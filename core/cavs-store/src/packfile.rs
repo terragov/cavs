@@ -135,8 +135,17 @@ impl PackWriter {
         flags: u32,
     ) -> Result<u64> {
         let offset = self.data_len;
-        self.out.write_all(stored)?;
-        self.hasher.update(stored);
+        if stored.len() >= cavs_hash::PARALLEL_UPDATE_MIN {
+            // The write and the pack hash read the same bytes: a large chunk
+            // has them run side by side, the hash itself across cores.
+            let (out, hasher) = (&mut self.out, &mut self.hasher);
+            let (written, ()) =
+                rayon::join(|| out.write_all(stored), || hasher.update_parallel(stored));
+            written?;
+        } else {
+            self.out.write_all(stored)?;
+            self.hasher.update(stored);
+        }
         self.data_len += stored.len() as u64;
         self.entries.push(PackEntry {
             hash,
@@ -175,8 +184,13 @@ impl PackWriter {
         crate::sync::sync_file(&file, mode)?;
         drop(file);
 
-        // Pack id = BLAKE3 of the whole file (streamed; packs can be large).
-        let pack_id = hash_file(&self.tmp_path)?;
+        // Pack id = BLAKE3 of the whole file. The hasher has seen every byte
+        // before the footer, so the footer finishes it: reading the pack back
+        // from disk to hash it again was a second full pass, on one core,
+        // over every byte a save writes.
+        let mut whole = self.hasher;
+        whole.update(&footer);
+        let pack_id = whole.finalize();
         let hex = to_hex(&pack_id);
         let final_path = pack_path(&self.packs_dir, &hex);
         std::fs::create_dir_all(final_path.parent().unwrap())?;
@@ -321,6 +335,8 @@ pub fn read_pack_index(path: &Path) -> Result<(ChunkHash, Vec<PackEntry>)> {
     Ok((pack_id, entries))
 }
 
+/// BLAKE3 of a whole file, streamed: what a pack's id is, by definition.
+#[cfg(test)]
 fn hash_file(path: &Path) -> Result<ChunkHash> {
     let mut file = File::open(path)?;
     let mut hasher = Hasher::new();
@@ -372,6 +388,32 @@ mod tests {
         let (pack_id, read_entries) = read_pack_index(&index_path(dir.path(), &pack_hex)).unwrap();
         assert_eq!(to_hex(&pack_id), pack_hex);
         assert_eq!(read_entries, entries);
+    }
+
+    #[test]
+    fn pack_id_is_the_hash_of_the_file_with_large_chunks() {
+        // Chunks above `PARALLEL_UPDATE_MIN` take the parallel update, small
+        // ones the serial one; the id comes from the running hasher, not a
+        // re-read, and must still be the BLAKE3 of the bytes on disk.
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = PackWriter::create(dir.path()).unwrap();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for len in [1usize, 4096, cavs_hash::PARALLEL_UPDATE_MIN, 3 << 20, 17] {
+            let data: Vec<u8> = (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state as u8
+                })
+                .collect();
+            w.append(hash_chunk(&data), &data, data.len() as u32, 0)
+                .unwrap();
+        }
+        let (hex, _) = w.finish().unwrap();
+        let pack = pack_path(dir.path(), &hex);
+        assert_eq!(to_hex(&hash_file(&pack).unwrap()), hex);
+        verify_pack(&pack).unwrap();
     }
 
     #[test]

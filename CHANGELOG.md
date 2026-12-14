@@ -6,6 +6,25 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **`cavs-store`: closing a pack no longer reads it back.** A pack's id is the
+  BLAKE3 of the whole file; `PackWriter::finish_with` computed it by reading
+  the pack from disk once it was synced, a second pass on one core over every
+  byte a save had just written. The writer's running hash has already seen
+  every byte before the footer, so the footer now finishes a copy of it. Same
+  id, same file. And a chunk of 128 KiB or more is written and hashed side by
+  side, the hash across cores (`rayon`). For a CAVS DB checkpoint of GPT-2
+  (1.65 GB, M5 Pro): no read-back and the parallel hash took its commit from
+  2.7 s to 2.0 s; writing and hashing side by side, a further 7%.
+
+### Added
+
+- **`cavs-hash`: `Hasher` is `Clone`, and `Hasher::update_parallel`** hashes a
+  large input across cores under the new `parallel` feature (`blake3/rayon`);
+  the digest is the same as `update`'s. `PARALLEL_UPDATE_MIN` (128 KiB) is
+  where it starts to pay.
+
 ## [1.8.0] — zstd 0.14, re-encoding repack, sync modes, cheaper ledger saves
 
 ### Added

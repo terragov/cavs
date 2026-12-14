@@ -8,11 +8,22 @@ use std::process::Command;
 
 fn cavs_bin() -> PathBuf {
     // target/debug/cavs next to the test binary's directory.
-    let mut path = std::env::current_exe().unwrap();
-    path.pop(); // deps/
-    path.pop(); // debug/
-    path.push("cavs");
-    path
+    // The binaries are in the profile directory (`target/debug`); this test
+    // runs from below it: `deps/` in cargo's old layout, `build/<package>/
+    // <hash>/out/` in the one cargo 1.100 uses. The first match going up.
+    let exe = std::env::current_exe().unwrap();
+    let found = exe
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join("cavs"))
+        .find(|p| p.is_file());
+    found.unwrap_or_else(|| {
+        panic!(
+            "no {:?} binary above {}: build it first (cargo build --workspace --bins)",
+            "cavs",
+            exe.display()
+        )
+    })
 }
 
 fn run(args: &[&str]) -> (bool, String) {
