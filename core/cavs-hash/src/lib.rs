@@ -27,9 +27,15 @@ pub fn hash_chunk(data: &[u8]) -> ChunkHash {
     *blake3::hash(data).as_bytes()
 }
 
+/// Inputs at least this long are worth splitting across cores in
+/// [`Hasher::update_parallel`]: below it the fork/join costs more than the
+/// hashing it spreads.
+pub const PARALLEL_UPDATE_MIN: usize = 128 * 1024;
+
 /// Incremental BLAKE3 hasher, for hashing streamed sections without
-/// buffering them in memory.
-#[derive(Default)]
+/// buffering them in memory. A clone carries the state so far, so the hash of
+/// a prefix and of the whole can share one pass.
+#[derive(Default, Clone)]
 pub struct Hasher(blake3::Hasher);
 
 impl Hasher {
@@ -38,6 +44,18 @@ impl Hasher {
     }
 
     pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    /// [`Self::update`], on every core when `data` is large and the
+    /// `parallel` feature is on. BLAKE3 is a tree hash: the state, and so the
+    /// digest, is the same however the input is split.
+    pub fn update_parallel(&mut self, data: &[u8]) {
+        #[cfg(feature = "parallel")]
+        if data.len() >= PARALLEL_UPDATE_MIN {
+            self.0.update_rayon(data);
+            return;
+        }
         self.0.update(data);
     }
 

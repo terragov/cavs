@@ -12,3 +12,8 @@ categories = ["cryptography"]
 
 [dependencies]
 blake3 = { workspace = true }
+
+[features]
+# `Hasher::update_parallel` hashes a large input on every core (rayon). The
+# digest is the same with or without it.
+parallel = ["blake3/rayon"]

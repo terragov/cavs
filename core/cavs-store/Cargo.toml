@@ -11,9 +11,10 @@ keywords = ["cavs", "content-addressable", "dedup", "storage", "cas"]
 categories = ["filesystem", "caching"]
 
 [dependencies]
-cavs-hash = { workspace = true }
+cavs-hash = { workspace = true, features = ["parallel"] }
 cavs-proto = { workspace = true }
 libc = "0.2"
+rayon = { workspace = true }
 memmap2 = "0.9"
 serde = { workspace = true }
 serde_json = { workspace = true }
