@@ -1051,7 +1051,8 @@ pub struct RepackReport {
     pub duplicates_removed: u64,
     /// How many were deleted because they did not read back and a pack held
     /// the object, sound: what a second write of a packed object leaves when
-    /// the power goes before it is flushed.
+    /// the power goes before it is flushed. Each of those objects was packed
+    /// again from the sound copy, with the deleted file's timestamp.
     pub damaged_removed: u64,
     /// Loose objects younger than `min_age`, left alone.
     pub too_young: u64,
@@ -1935,8 +1936,12 @@ impl FsObjectStore {
     /// pack, and deleted only once that pack and its index are durable and
     /// have their names — synced, whatever the store's durability. One that
     /// does not verify is left where it is and reported, unless a pack holds
-    /// a sound copy of the object, in which case the file is only in that
-    /// copy's way and is deleted.
+    /// a sound copy of the object. Then the file's bytes are only in that
+    /// copy's way, but its timestamp is not: storing an object takes a file
+    /// of the right length for the object and brings its timestamp forward,
+    /// so the file may be the only record that the object was stored again.
+    /// The object is packed again from the sound copy under the file's
+    /// timestamp, and the file is deleted.
     ///
     /// A loose object that is already in a pack is simply deleted when the
     /// pack is at least as young as the file — a repack that crashed before
@@ -2013,7 +2018,7 @@ impl FsObjectStore {
         let mut superseded: Vec<ObjectId> = Vec::new();
         // Loose files that do not read back, in front of a packed copy that
         // does.
-        let mut damaged: Vec<(ObjectId, SystemTime)> = Vec::new();
+        let mut damaged: BTreeSet<ObjectId> = BTreeSet::new();
 
         let temporary_directory = self.root.join("tmp");
         let mut writer: Option<PackWriter> = None;
@@ -2025,18 +2030,26 @@ impl FsObjectStore {
                 // Removed since it was listed.
                 Ok(None) => continue,
                 // A write that was cut short, in front of the copy it was
-                // refreshing: the pack still answers for the object, and the
-                // file is only in its way.
-                Err(_) if packed_before && matches!(packs.read(&id), Ok(Some(_))) => {
-                    damaged.push((id, written));
-                    continue;
-                }
-                Err(e) => {
-                    report
-                        .skipped
-                        .push((id, RepackSkip::Damaged(e.to_string())));
-                    continue;
-                }
+                // refreshing: the pack still answers for the object, and
+                // the file's bytes are only in its way. Its timestamp is
+                // another matter. The file is younger than the pack, and
+                // may have been made so by someone storing the object again
+                // and finding a file of the right length already there. So
+                // the object is packed again like any other stored after it
+                // was packed — from the copy that reads, under the date of
+                // the file that does not.
+                Err(e) => match packs.read(&id) {
+                    Ok(Some(object)) if packed_before => {
+                        damaged.insert(id);
+                        object
+                    }
+                    _ => {
+                        report
+                            .skipped
+                            .push((id, RepackSkip::Damaged(e.to_string())));
+                        continue;
+                    }
+                },
             };
             report.objects_packed += 1;
             report.bytes_packed += bytes.len() as u64;
@@ -2069,7 +2082,7 @@ impl FsObjectStore {
         }
 
         if options.dry_run {
-            report.loose_removed = (removable.len() + damaged.len()) as u64;
+            report.loose_removed = removable.len() as u64;
             report.duplicates_removed = duplicates as u64;
             report.damaged_removed = damaged.len() as u64;
             return Ok(report);
@@ -2114,7 +2127,6 @@ impl FsObjectStore {
                 !published.contains(&pack.name)
                     && removable[..duplicates]
                         .iter()
-                        .chain(&damaged)
                         .any(|(id, _)| pack.find_live(id).is_some())
             })
             .collect();
@@ -2131,20 +2143,12 @@ impl FsObjectStore {
                     if index < duplicates {
                         report.duplicates_removed += 1;
                     }
+                    if damaged.contains(id) {
+                        report.damaged_removed += 1;
+                    }
                 }
                 Taken::Gone => {}
                 Taken::StoredAgain => report.skipped.push((*id, RepackSkip::StoredAgain)),
-            }
-        }
-        for (id, listed) in &damaged {
-            if !packs.holds(id) {
-                continue;
-            }
-            // Written again since it was listed, and whole this time: then
-            // it is an object stored again, and the next repack's to move.
-            if self.remove_loose_if(id, |written| written == Some(*listed))? == Taken::Removed {
-                report.loose_removed += 1;
-                report.damaged_removed += 1;
             }
         }
         Ok(report)

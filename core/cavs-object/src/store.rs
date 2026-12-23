@@ -540,9 +540,15 @@ impl FsObjectStore {
     ///
     /// The loose file is judged and deleted under the lock a writer holds to
     /// store the object again, and the packed copies are only buried once it
-    /// has been judged stale. So an object stored again at any point either
-    /// shows a fresh file here, or is written to a new one this never
-    /// touches.
+    /// has been judged stale. So a writer through this handle comes either
+    /// before the judgement or after the deletion. After it, the object is
+    /// written to a new file this never touches. Before it, the file shows
+    /// whatever timestamp the writer left — and a writer leaves a timestamp
+    /// that is less than [`TOUCH_AFTER`] old as it finds it. A cutoff that
+    /// allows for that, as a collection's does for any grace other than
+    /// zero, then sees the file as fresh. One that does not — a grace of
+    /// zero — can see a file stored again a moment ago as stale, and delete
+    /// it: a grace of zero protects nothing stored during the sweep.
     pub(crate) fn remove_object_unless_written_since(
         &self,
         id: &ObjectId,
@@ -570,11 +576,17 @@ impl FsObjectStore {
     /// here, and the file is then seen to be fresh, or after the file is
     /// gone, and then what it leaves is a file this never looked at.
     ///
-    /// That holds between the users of one handle. Two processes are kept
-    /// apart only by the order of their system calls, which leaves the
-    /// instant between reading the timestamp and deleting the file; a store
-    /// collected by one process while another writes to it relies on the
-    /// grace period for that, as it always has.
+    /// That holds between the users of one handle, and only there: the lock
+    /// is the handle's. A writer through another handle, or in another
+    /// process, is kept apart from this only by the order of the system
+    /// calls, and can bring the timestamp forward in the instant between its
+    /// being read here and the file being deleted. For an object that was
+    /// young anyway the grace period has already kept it. For an old object
+    /// nothing refers to, that write was the only sign it is wanted again,
+    /// and it is lost: the writer is told the object is stored, and the file
+    /// is gone. A store collected through one handle while objects are
+    /// stored through another can lose an object that way; one handle
+    /// cannot.
     pub(crate) fn remove_loose_if(
         &self,
         id: &ObjectId,
@@ -720,7 +732,19 @@ impl FsObjectStore {
                 }
             }
         }
-        // Nothing there, or something that does not read.
+        // Something is there that does not read. Its bytes are worth
+        // nothing, but its timestamp may be the only record that the object
+        // was stored again after it was packed — storing an object takes a
+        // file of the right length for the object and only brings its
+        // timestamp forward. The file put in its place keeps the younger of
+        // the two dates.
+        let damaged = fs::metadata(&path).and_then(|found| found.modified()).ok();
+        if let Some(younger) = damaged.filter(|found| stored.is_none_or(|stored| *found > stored)) {
+            let _ = fs::OpenOptions::new()
+                .write(true)
+                .open(&tmp)
+                .and_then(|file| file.set_modified(younger));
+        }
         self.name_loose(&tmp, id, bytes).map(|path| (path, true))
     }
 

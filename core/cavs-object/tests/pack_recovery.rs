@@ -430,6 +430,69 @@ fn a_loose_copy_cut_short_does_not_hide_the_packed_one() {
     }
 }
 
+/// A file of the right length is taken for the object when the object is
+/// stored again, and only has its timestamp brought forward. If its bytes
+/// are wrong and a pack holds the object, that timestamp is the one record
+/// that the object is wanted again. Whatever clears the file away — a repack,
+/// an unpack — has to keep the date, or the object goes back to looking as
+/// old as its pack and the next collection takes it.
+#[test]
+fn clearing_away_a_damaged_loose_copy_keeps_the_date_it_was_stored_again() {
+    for length in ["the right length", "one byte short"] {
+        for cleared_by in ["a repack", "an unpack"] {
+            let context = format!("{length}, cleared by {cleared_by}");
+            let dir = tempfile::tempdir().unwrap();
+            let store = open(&dir.path().join("objects"));
+            let bytes = vec![9u8; 3000];
+            let id = store.put_object(ObjectKind::Chunk, &bytes).unwrap();
+            let loose = loose_path(&store, &id);
+            let whole = fs::read(&loose).unwrap();
+            backdate(&loose, Duration::from_secs(3 * 3600));
+            store.repack(&RepackOptions::default()).unwrap();
+            assert!(!loose.exists());
+
+            // The power went during a second write of it, some time ago.
+            let left = if length == "the right length" {
+                whole.len()
+            } else {
+                whole.len() - 1
+            };
+            fs::write(&loose, vec![0u8; left]).unwrap();
+            backdate(&loose, Duration::from_secs(600));
+            // Now someone stores it again, about to refer to it.
+            store.put_object(ObjectKind::Chunk, &bytes).unwrap();
+
+            if cleared_by == "a repack" {
+                let report = store.repack(&RepackOptions::default()).unwrap();
+                assert!(report.skipped.is_empty(), "{context}: {:?}", report.skipped);
+                assert_eq!(report.objects_repacked, 1, "{context}");
+                assert_eq!(
+                    report.damaged_removed,
+                    u64::from(left == whole.len()),
+                    "{context}"
+                );
+                assert!(!loose.exists(), "{context}");
+            } else {
+                let report = store.unpack(&UnpackOptions::default()).unwrap();
+                assert!(report.damaged.is_empty(), "{context}");
+                assert_eq!(fs::read(&loose).unwrap(), whole, "{context}");
+            }
+            let age = store
+                .object_written_at(&id)
+                .unwrap()
+                .unwrap()
+                .elapsed()
+                .unwrap();
+            assert!(age < Duration::from_secs(60), "{context}: {age:?} old");
+            let an_hour = GcOptions::default().with_grace(Duration::from_secs(3600));
+            let report = collect(&store, &|| Ok(Vec::new()), &an_hour).unwrap();
+            assert!(report.removed.is_empty(), "{context}");
+            assert_eq!(report.kept_by_grace, 1, "{context}");
+            assert_eq!(store.get_object(&id).unwrap().bytes, bytes, "{context}");
+        }
+    }
+}
+
 /// The same torn file with no pack behind it. A write cut short leaves a
 /// file that is empty or stops part way, and storing the object again has to
 /// store it, not answer that a file of that name exists.
