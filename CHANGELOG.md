@@ -38,21 +38,40 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   still opens as the format 1 store it always was.
 
 - **`cavs-object`: storing an object that is already there brings its
-  timestamp forward, and checks that it is there.** `put_object` returned as
+  timestamp forward, and checks the file's length.** `put_object` returned as
   soon as a file of the right name existed. So an object written again by a
   transaction in flight looked as old as its first copy, and a collection's
-  grace period did not cover it; and a file left empty by a power cut under
-  the right name was answered with "already stored". The second write now
-  compares the file with the bytes in hand, rewrites it if they differ, and
-  otherwise sets its modification time to now. `collect` reads that timestamp
-  and deletes under a lock the writer also holds, which closes the moment
-  between looking and deleting in which an object stored again through the
-  same handle could still be removed.
+  grace period did not cover it; and a file left empty or cut short by a
+  power cut under the right name was answered with "already stored". The
+  second write is still one `stat`: a file of the length the object must have
+  on disk is taken for it, and its modification time is set to now if it is
+  more than a minute old; a file of any other length is written afresh.
+  `collect` allows for that minute by taking any grace period other than zero
+  a minute longer, and it reads the timestamp and deletes under a lock the
+  writer also holds, which closes the moment between looking and deleting in
+  which an object stored again through the same handle could still be
+  removed.
 
-- **`cavs-object`: `ObjectError` has a new variant, `UnreadablePack`,** and
-  `StoreVerifyReport` a new field, `ignored_packs`; `is_clean` is false while
-  it is not empty. Code that matches `ObjectError` exhaustively, or builds a
-  `StoreVerifyReport` by hand, needs a line for each.
+- **`cavs-object`: a collection holds the store's maintenance lock from its
+  mark to its sweep.** It took the lock only to sweep, so a repack or an
+  unpack through the same handle could move objects while the mark was
+  reading them. `remove_object`, `repack`, `compact_packs` and `unpack`
+  called through a handle now wait for a collection running through it to
+  finish, and the function that reads the roots must not call them. A
+  collection that finds the packs rearranged under its mark by another
+  process deletes nothing and sets the new
+  `GcReport::aborted_because_packs_changed`.
+
+- **`cavs-object`: `ObjectError`, `GcReport` and `StoreVerifyReport` are
+  `#[non_exhaustive]`.** `ObjectError` has a new variant, `UnreadablePack`;
+  `StoreVerifyReport` a new field, `ignored_packs` (`is_clean` is false while
+  it is not empty); `GcReport` a new field, `aborted_because_packs_changed`.
+  Code that matches `ObjectError` needs a wildcard arm, and code that built
+  either report with a struct literal has to start from `Default::default()`.
+  That is a breaking change, made once so that the next variant or field is
+  not one. The types this version adds — `RepackOptions`, `RepackReport`,
+  `RepackSkip`, `CompactOptions`, `CompactReport`, `UnpackOptions`,
+  `UnpackReport`, `PackStats` — are `#[non_exhaustive]` from the start.
 
 ### Added
 
@@ -93,6 +112,15 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     object leaves when the power goes before it is flushed — does not hide
     the packed copy: reads fall through to the pack, and a repack deletes the
     file.
+  - An object is never reported missing while a repack or an unpack is
+    moving it between a loose file and a pack, through the same handle or
+    another: a read answers "not here" only for packs that were the handle's
+    own before it looked for the loose file and are still what the directory
+    holds afterwards.
+  - A second handle notices a pack that was published again under its own
+    name, and reads the age of the file now there. `FsObjectStore::format` is
+    what `info` said when the handle last read it; whether to raise the
+    format is decided from the file each time a pack is published.
   - `FsObjectStore::pack_stats` reports packs, packed and loose objects,
     bytes and tombstoned bytes. See the crate README for the format and the
     rules.
@@ -101,8 +129,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rewritten to `cavs-object-store 2` before a store's first pack is published
   (`STORE_FORMAT_V2`, `FsObjectStore::format`). `unpack` is the way back: it
   writes every packed object out as a loose file, syncs them, deletes the
-  packs and, once none is left, returns `info` to format 1. See the upgrade
-  notes above.
+  packs and, once none is left, returns `info` to format 1; the empty `packs`
+  directory stays. See the upgrade notes above.
 
 ## [1.8.0] — zstd 0.14, re-encoding repack, sync modes, cheaper ledger saves
 

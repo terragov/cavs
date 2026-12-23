@@ -82,6 +82,15 @@ loose file first and the packs second, and verifies what it reads against the
 id either way. A handle that was open before another one repacked or
 compacted finds the new packs on its next miss, for the price of one `stat`.
 
+**An object that is moving is never reported missing.** A repack takes an
+object from a loose file into a pack and an unpack takes it back, and a read
+that looked for the loose file before such a move and at the packs after it
+would find the object in neither. So a read only answers "not here" when the
+packs it asked were already the handle's own before it looked for the loose
+file and are still what the directory holds afterwards; otherwise it looks in
+both places again. That holds through the handle doing the moving and through
+any other handle on the same directory.
+
 **The index is never trusted, and never needed.** It carries the pack's
 checksum and its own, and one that is cut short, edited, belongs to another
 pack or is missing is set aside. A pack says of itself everything its index
@@ -124,22 +133,59 @@ object again brings its timestamp forward — and writes a loose copy if the onl
 one was packed. That copy is not only a timestamp: a pack is something a
 collection in another process may be removing the object from at that moment,
 and a loose file the write made itself is the one copy nothing else has a
-claim on. The next repack packs it again and buries the older one. Compaction
-keeps the ages it found, so compacting often does not keep garbage alive.
+claim on. The next repack packs it again and buries the older one; if the
+pack that comes out is the very one the object was in, it is published over
+the old one under a younger timestamp, and a handle that had the old file open
+notices the file under the name is another and reads the age of that one.
+Compaction keeps the ages it found, so compacting often does not keep garbage
+alive.
+
+**Storing an object that is already there costs one `stat`.** A loose file is
+a 14-byte header and the object's bytes, so the length it must have is known
+from the bytes in hand. A file of that length is taken for the object, and
+its timestamp is brought forward only when it is more than a minute old — a
+store that is handed the same objects again and again is not writing metadata
+each time. To make up for that minute, `collect` takes any grace period other
+than zero a minute longer than it says. A file of another length is what a
+write cut short by a crash leaves — empty, or stopped part way — and is
+written afresh. A file of the right length with the wrong bytes in it is not
+looked for by `put_object`: a read refuses it, and `verify_all` reports it.
 
 **A loose copy that does not read does not hide a packed one.** A second write
 of a packed object is not synced until the next `flush`, and a power cut in
-between can leave its file empty under the right name. Reads fall through to
-the pack; storing the object again checks the file against the bytes in hand
-and rewrites it; a repack deletes it.
+between can leave its file damaged under the right name. Reads fall through to
+the pack, and a repack deletes the file.
 
 **A crash leaves nothing to repair.** A pack is written under `tmp/`, synced,
 renamed, and only then indexed. A crash in between leaves a pack without an
 index, which is read like any other, beside the files it was about to replace.
+A repack that finds its objects already in a pack — placed by a run that died,
+or that could not sync the directory — syncs that pack, its index and the
+directory itself before it deletes a loose file in favour of it.
 
-Run one repack, compaction, unpack or collection at a time on a store. A
-handle serialises its own, and keeps them apart from its own writers; nothing
-serialises two processes.
+**One maintainer at a time.** A repack, a compaction, an unpack, a collection
+and `remove_object` each copy objects from one place to another and delete the
+place they were, and none of them is safe against another doing the same.
+
+- Within one `FsObjectStore` this is enforced: each takes the handle's
+  maintenance lock and holds it to the end. A collection holds it from before
+  it marks until after it sweeps, so `remove_object` — and anything else on
+  the list — called through the same handle waits for a running collection or
+  repack to finish, however long that is. The function that reads a
+  collection's roots is called with the lock held and must not call any of
+  them.
+- Between two handles, or two processes, nothing enforces it, and it is the
+  business of whatever already keeps two writers off the same references.
+  A collection does notice that the packs were rearranged under its mark,
+  deletes nothing, and sets `GcReport::aborted_because_packs_changed`.
+- Reading and storing objects needs no such care, from any handle, at any
+  time — including while another handle repacks, compacts or unpacks.
+
+A compaction and an unpack wait a moment — a tenth of a second, or three
+seconds on a filesystem that stamps directories in whole seconds — before they
+delete a pack, so that a pack is never created and deleted inside one tick of
+the directory's clock, which a reader on another handle could not tell from
+nothing having happened.
 
 ### Upgrading, and going back
 
@@ -168,11 +214,27 @@ assert_eq!(report.format, STORE_FORMAT_V1);
 ```
 
 `unpack` writes every packed object out as a loose file, syncs them, deletes
-the packs, and — once no pack is left — sets `info` back to format 1. What was
-removed stays removed. A pack holding an object that does not read back is
-left in place and listed in `UnpackReport::damaged`, and the store stays at
-format 2 until it is dealt with: check `report.format` before pointing an
-older version at the store.
+the packs, and — once no pack is left — sets `info` back to format 1. The
+`packs` directory stays, empty. What was removed stays removed. A pack holding
+an object that does not read back is left in place and listed in
+`UnpackReport::damaged`, and the store stays at format 2 until it is dealt
+with: check `report.format` before pointing an older version at the store.
+
+While a store is being unpacked, other handles and other processes on it:
+
+- may read and store objects, as at any other time;
+- must not run `collect`, `repack`, `compact_packs`, `unpack` or
+  `remove_object` — the rule above, and the reason it matters most here: a
+  repack that runs into an unpack puts objects back into packs the unpack is
+  about to report gone;
+- must not be a version from before packs. Point one at the store only after
+  `unpack` has returned with `report.format == 1`.
+
+`FsObjectStore::format` is what `info` said when that handle last read it — on
+opening, and each time it publishes a pack or unpacks. A handle decides
+whether to raise the format from the file, not from what it remembers, so a
+store another handle unpacked is raised again by the next repack through any
+handle.
 
 ## Bundles
 
