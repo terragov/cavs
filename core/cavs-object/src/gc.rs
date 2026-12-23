@@ -17,6 +17,15 @@
 //! order matters — candidates are computed against a frozen view and confirmed
 //! against a fresh one, so an object that became reachable in between is kept.
 //!
+//! A fourth thing protects the mark itself. Reachability is read off the
+//! store, and a store that is being repacked, compacted or unpacked while it
+//! is read is a store whose objects are moving. So a collection takes the
+//! store's maintenance lock before it marks and keeps it until it has swept:
+//! nothing else through the same handle rearranges the store in between. What
+//! another process does to the packs cannot be locked out from here; it is
+//! noticed instead, and a collection whose mark may have been taken across
+//! such a change deletes nothing and says so.
+//!
 //! Everything it does is reported: what was kept, why, and what was removed.
 
 use std::collections::BTreeSet;
@@ -24,7 +33,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::error::Result;
 use crate::id::ObjectId;
-use crate::store::{FsObjectStore, ObjectStore};
+use crate::store::{FsObjectStore, ObjectStore, TOUCH_AFTER};
 use crate::walk::{walk_reachable, GraphSource, WalkOptions};
 
 /// How to run a collection.
@@ -33,6 +42,13 @@ pub struct GcOptions {
     /// Objects younger than this are kept whatever the graph says. This is
     /// what stops a collection from deleting a half-finished transaction's
     /// work out from under it.
+    ///
+    /// Storing an object that is already in the store only brings its
+    /// timestamp forward when the timestamp is more than a minute old, so an
+    /// object stored again a moment ago may look up to a minute older than
+    /// it is. Any grace other than zero is therefore taken a minute longer
+    /// than it says, and the promise holds as written: what was stored
+    /// within `grace` is kept. A grace of zero protects nothing, as before.
     pub grace: Duration,
     /// Ids a caller has claimed. A lease says "I am about to reference this",
     /// which the reference store cannot yet know.
@@ -74,6 +90,7 @@ impl GcOptions {
 
 /// What a collection did, in enough detail to explain any one decision.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct GcReport {
     pub dry_run: bool,
     pub roots: u64,
@@ -92,6 +109,10 @@ pub struct GcReport {
     /// Set when the roots moved while the candidate list was being built, in
     /// which case nothing was deleted.
     pub aborted_because_roots_moved: bool,
+    /// Set when the packs were rearranged by another process while this
+    /// collection was working out what is reachable, in which case nothing
+    /// was deleted: what it read of the store may describe no one moment.
+    pub aborted_because_packs_changed: bool,
 }
 
 impl GcReport {
@@ -105,16 +126,27 @@ impl GcReport {
 /// `roots` is read twice: once to mark, and once more before anything is
 /// deleted. If it changed in between, nothing is deleted and the report says
 /// why — a collection that races a commit should lose the race, not the data.
+///
+/// A repack, a compaction, an unpack and a removal through the same handle
+/// wait until the collection has finished, and it waits for them. `roots` is
+/// called with that lock held, so it must not start any of those itself.
 pub fn collect(
     store: &FsObjectStore,
     read_roots: &dyn Fn() -> Result<Vec<ObjectId>>,
     options: &GcOptions,
 ) -> Result<GcReport> {
+    // From the mark to the last deletion. An object that is moved from a
+    // pack to a loose file, or the other way, while the mark walks past it is
+    // an object the mark can miss, and whatever hangs from an object the mark
+    // missed is deleted by the sweep.
+    let _maintenance = store.maintenance();
+
     // Reachability is only as good as what can be read. A pack that cannot
     // be opened may hold the commit everything else hangs from, and a mark
     // that does not find it would leave the whole store looking like garbage.
     // So a collection does not start on a store with a pack it cannot read.
     store.sound_packs_read_afresh()?;
+    let packs_at_the_mark = store.view_epoch();
 
     let frozen = read_roots()?;
     let mut report = GcReport {
@@ -135,6 +167,14 @@ pub fn collect(
 
     let cutoff = SystemTime::now()
         .checked_sub(options.grace)
+        .and_then(|cutoff| {
+            // What storing an object again may have left unsaid.
+            if options.grace.is_zero() {
+                Some(cutoff)
+            } else {
+                cutoff.checked_sub(TOUCH_AFTER)
+            }
+        })
         .unwrap_or(SystemTime::UNIX_EPOCH);
 
     let mut candidates: Vec<ObjectId> = Vec::new();
@@ -166,12 +206,23 @@ pub fn collect(
         return Ok(report);
     }
 
-    // A repack deletes loose files in favour of the pack it has just
-    // written, and for a moment in the middle of that an object stored again
-    // answers with its pack's age instead of its own. The sweep waits its
-    // turn, so the timestamps it reads are ones nothing is half way through
-    // moving.
-    let _maintenance = store.maintenance();
+    // And a second look at the store. Nothing through this handle has moved
+    // an object since the mark began, but another process may have, and a
+    // mark taken across that can have looked for an object where it no
+    // longer was. Two signs of it: the packs are not the ones the mark
+    // started with, or something the mark found missing is there now. Either
+    // way the mark is not to be acted on.
+    let mut found_after_all = false;
+    report.missing_roots.retain(|id| {
+        let there = store.has_object(id).unwrap_or(true);
+        found_after_all |= there;
+        !there
+    });
+    if found_after_all || store.packs_now_counted()? != packs_at_the_mark {
+        report.aborted_because_packs_changed = true;
+        return Ok(report);
+    }
+
     for id in candidates {
         // And one last check per object: a writer that raced the sweep leaves
         // a fresh mtime, and a fresh object is not garbage.

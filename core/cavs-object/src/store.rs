@@ -23,7 +23,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::envelope::{DecodeLimits, ObjectEnvelope};
 use crate::error::{ObjectError, Result};
@@ -44,6 +44,16 @@ const INFO_PREFIX: &str = "cavs-object-store";
 /// Bytes before the canonical object bytes in a loose file.
 const LOOSE_HEADER_LEN: usize = 8 + 2 + 4;
 const LOOSE_LOCKS: usize = 64;
+/// How old a loose file's timestamp may get before storing its object again
+/// brings it forward.
+///
+/// Storing an object that is already there says "this is in use", and the
+/// timestamp is where a collection reads that. Saying it again a moment later
+/// adds nothing, and costs a metadata write each time — on a store that sees
+/// the same objects stored over and over, most of what it does. So the
+/// timestamp is left alone while it is younger than this, and a collection
+/// allows for it: see [`crate::gc::GcOptions::grace`].
+pub(crate) const TOUCH_AFTER: Duration = Duration::from_secs(60);
 
 /// An object, as read back out of a store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +91,7 @@ pub struct VerifyResult {
 
 /// Outcome of sweeping a whole store.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct StoreVerifyReport {
     pub checked: u64,
     pub bytes: u64,
@@ -160,6 +171,11 @@ pub struct FsObjectStore {
     pub(crate) rescan: Mutex<()>,
     /// Orders scans against the misses that ask for them.
     pub(crate) scan_clock: AtomicU64,
+    /// Counts the views of the packs this handle has had. A read loads it
+    /// before it looks for a loose file and again after it has asked the
+    /// packs: unchanged, the packs it asked are the ones that were there
+    /// before it looked.
+    pub(crate) view_epoch: AtomicU64,
     /// One repack, compaction or collection sweep at a time through this
     /// handle. A removal that ran while a pack was being rewritten would be
     /// undone by the rewrite.
@@ -205,6 +221,7 @@ impl FsObjectStore {
             packs: RwLock::new(Arc::new(PackSet::unloaded())),
             rescan: Mutex::new(()),
             scan_clock: AtomicU64::new(0),
+            view_epoch: AtomicU64::new(0),
             maintenance: Mutex::new(()),
             removals: Mutex::new(BTreeSet::new()),
             loose_locks: std::array::from_fn(|_| Mutex::new(())),
@@ -212,21 +229,40 @@ impl FsObjectStore {
         })
     }
 
-    /// The layout version this store's `info` file records.
+    /// The layout version this store's `info` file recorded when this handle
+    /// last read or wrote it: on opening, and whenever it publishes a pack or
+    /// unpacks. Another handle may have changed the file since.
     pub fn format(&self) -> u16 {
         self.format.load(Ordering::Acquire)
     }
 
     /// Record that this store now needs a build that reads packs.
     ///
-    /// Called before the first pack is published, never after: a crash in
-    /// between leaves a version 2 store with no packs, which is harmless,
-    /// where the other order would leave packs an older build walks past.
+    /// Called before a pack is published, never after: a crash in between
+    /// leaves a version 2 store with no packs, which is harmless, where the
+    /// other order would leave packs an older build walks past.
+    ///
+    /// The answer is read from the file every time. What this handle
+    /// remembers is what the file said when it last looked, and another
+    /// handle may have unpacked the store and written it back to version 1
+    /// since.
     pub(crate) fn require_format_v2(&self) -> Result<()> {
-        if self.format() >= STORE_FORMAT_V2 {
+        if self.recorded_format()? >= STORE_FORMAT_V2 {
             return Ok(());
         }
         self.write_format(STORE_FORMAT_V2)
+    }
+
+    /// What `info` says now. A file that is not there or cannot be read is
+    /// version 1, as it is to [`FsObjectStore::open`]; one written by a
+    /// build newer than this is an error.
+    pub(crate) fn recorded_format(&self) -> Result<u16> {
+        let version = match fs::read(self.root.join("info")) {
+            Ok(raw) => parse_info(&raw)?,
+            Err(_) => STORE_FORMAT_V1,
+        };
+        self.format.store(version, Ordering::Release);
+        Ok(version)
     }
 
     /// Replace `info` with one that records `version`, whole or not at all,
@@ -440,12 +476,25 @@ impl FsObjectStore {
     /// A loose copy answers with its own timestamp, which storing the object
     /// again refreshes. An object that is only packed answers with its pack's,
     /// which is never older than the moment any object in it was last stored.
+    ///
+    /// A pack's timestamp is read from the file its name points at now. A
+    /// pack can be published again under the name it had, with a younger
+    /// timestamp, when an object in it is stored again and repacked; so the
+    /// packs directory is looked at before a pack answers, and that costs one
+    /// `stat` more than a read does.
     pub fn object_written_at(&self, id: &ObjectId) -> Result<Option<SystemTime>> {
-        match fs::metadata(self.loose_path(id)) {
-            Ok(metadata) => Ok(metadata.modified().ok()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.packed_written_at(id),
-            Err(e) => Err(io_err("stat object")(e)),
-        }
+        let path = self.loose_path(id);
+        Ok(self
+            .read_through(
+                true,
+                || match fs::metadata(&path) {
+                    Ok(metadata) => Ok(Some(metadata.modified().ok())),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(io_err("stat object")(e)),
+                },
+                |packs| Ok(packs.written_at(id)),
+            )?
+            .flatten())
     }
 
     /// Delete an object. Returns whether it was there.
@@ -460,9 +509,23 @@ impl FsObjectStore {
     /// Refused with [`ObjectError::UnreadablePack`] while the store has a
     /// pack it cannot read: nothing is deleted from a store that cannot say
     /// what it holds.
+    ///
+    /// This waits for a repack, a compaction, an unpack or a collection
+    /// running through the same handle to finish, however long that takes. It
+    /// has to: each of those copies objects from one place to another and
+    /// then deletes the place they were, and a removal that landed in between
+    /// would be recorded against a copy that is about to be thrown away,
+    /// leaving the object in the other.
     pub fn remove_object(&self, id: &ObjectId) -> Result<bool> {
         let _maintenance = self.maintenance();
         self.remove_object_unguarded(id)
+    }
+
+    /// Is a repack, a compaction, an unpack, a collection or a removal
+    /// running through this handle right now?
+    #[cfg(test)]
+    pub(crate) fn maintenance_is_running(&self) -> bool {
+        self.maintenance.try_lock().is_err()
     }
 
     /// Wait for whatever maintenance is running through this handle, and
@@ -553,50 +616,47 @@ impl FsObjectStore {
         }
     }
 
-    /// Is this object already stored loose, whole? If it is, its timestamp is
-    /// brought forward to now.
+    /// Is this object already stored loose? If it is, its timestamp is
+    /// brought forward to now, unless it is recent already.
     ///
-    /// Whole is checked, not assumed. A file that was renamed into place and
-    /// not yet synced when the power went can come back empty or full of
-    /// zeros under its right name, and answering "already stored" for that
-    /// would turn a write the caller was told had succeeded into an object
-    /// that cannot be read. The caller has the bytes in hand, so the check is
-    /// a comparison, not a hash.
-    fn refresh_loose(&self, id: &ObjectId, kind: ObjectKind, bytes: &[u8]) -> bool {
+    /// The file is judged by its length. A loose file is a fixed header and
+    /// the object's bytes, so the length it must have is known from the
+    /// bytes in hand, and one `stat` tells a file of that length from the two
+    /// things a write cut short by a crash leaves under the right name: an
+    /// empty file, and one that stops part way. Those are not taken for the
+    /// object, and the caller writes it afresh. A file of the right length
+    /// with the wrong bytes in it is not looked for here — that would be
+    /// reading every object stored twice — and is found by a read, which
+    /// checks every object against its id, and by `verify_all`.
+    fn refresh_loose(&self, id: &ObjectId, bytes: &[u8]) -> bool {
         let _held = self.loose_lock(id);
-        self.refresh_loose_held(id, kind, bytes)
+        self.refresh_loose_held(id, bytes)
     }
 
     /// [`FsObjectStore::refresh_loose`] for a caller that holds the object's
     /// lock already.
-    fn refresh_loose_held(&self, id: &ObjectId, kind: ObjectKind, bytes: &[u8]) -> bool {
+    fn refresh_loose_held(&self, id: &ObjectId, bytes: &[u8]) -> bool {
         let path = self.loose_path(id);
-        let mut file = match fs::OpenOptions::new().read(true).write(true).open(&path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
-            // It cannot be touched. It may still be there to read, and an
-            // object that could not be touched is still stored.
-            Err(_) => match fs::File::open(&path) {
-                Ok(file) => file,
-                Err(_) => return false,
-            },
+        let Ok(metadata) = fs::metadata(&path) else {
+            return false;
         };
-        let expected = (LOOSE_HEADER_LEN + bytes.len()) as u64;
-        if file
-            .metadata()
-            .map_or(true, |metadata| metadata.len() != expected)
-        {
+        if !metadata.is_file() || metadata.len() != (LOOSE_HEADER_LEN + bytes.len()) as u64 {
             return false;
         }
-        let mut raw = Vec::with_capacity(expected as usize + 1);
-        if file.read_to_end(&mut raw).is_err()
-            || raw.len() as u64 != expected
-            || raw[..LOOSE_HEADER_LEN] != loose_header(kind)
-            || &raw[LOOSE_HEADER_LEN..] != bytes
-        {
-            return false;
+        // A timestamp ahead of the clock is as fresh as one can be.
+        let now = SystemTime::now();
+        let recent = metadata.modified().is_ok_and(|written| {
+            now.duration_since(written)
+                .map_or(true, |age| age < TOUCH_AFTER)
+        });
+        if !recent {
+            // Best effort: an object that could not be touched is still
+            // stored.
+            let _ = fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(now));
         }
-        let _ = file.set_modified(SystemTime::now());
         true
     }
 
@@ -616,7 +676,7 @@ impl FsObjectStore {
     ) -> Result<PathBuf> {
         let tmp = self.write_temporary(id, kind, bytes, None, sync)?;
         let _held = self.loose_lock(id);
-        self.name_loose(&tmp, id, kind, bytes)
+        self.name_loose(&tmp, id, bytes)
     }
 
     /// Give an object that is leaving a pack a loose file dated `stored`,
@@ -635,13 +695,33 @@ impl FsObjectStore {
         stored: Option<SystemTime>,
     ) -> Result<(PathBuf, bool)> {
         let tmp = self.write_temporary(id, kind, bytes, stored, false)?;
+        let path = self.loose_path(id);
         let _held = self.loose_lock(id);
-        if matches!(self.get_loose(id), Ok(Some(_))) {
-            let _ = fs::remove_file(&tmp);
-            return Ok((self.loose_path(id), false));
+        // A link, not a rename: it fails when the name is taken, where a
+        // rename would replace whatever another process had just put there.
+        // The lock only keeps this handle's writers out.
+        match fs::hard_link(&tmp, &path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp);
+                return Ok((path, true));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if matches!(self.get_loose(id), Ok(Some(_))) {
+                    let _ = fs::remove_file(&tmp);
+                    return Ok((path, false));
+                }
+            }
+            // A filesystem without links. The look and the rename are then
+            // two steps to another process, and one to this handle.
+            Err(_) => {
+                if matches!(self.get_loose(id), Ok(Some(_))) {
+                    let _ = fs::remove_file(&tmp);
+                    return Ok((path, false));
+                }
+            }
         }
-        self.name_loose(&tmp, id, kind, bytes)
-            .map(|path| (path, true))
+        // Nothing there, or something that does not read.
+        self.name_loose(&tmp, id, bytes).map(|path| (path, true))
     }
 
     /// An object's bytes in a file under `tmp/`, ready to be given its name.
@@ -684,13 +764,7 @@ impl FsObjectStore {
 
     /// Give a temporary file its object's name. The caller holds the
     /// object's lock.
-    fn name_loose(
-        &self,
-        tmp: &Path,
-        id: &ObjectId,
-        kind: ObjectKind,
-        bytes: &[u8],
-    ) -> Result<PathBuf> {
+    fn name_loose(&self, tmp: &Path, id: &ObjectId, bytes: &[u8]) -> Result<PathBuf> {
         let path = self.loose_path(id);
         match fs::rename(tmp, &path) {
             Ok(()) => Ok(path),
@@ -698,9 +772,9 @@ impl FsObjectStore {
                 let _ = fs::remove_file(tmp);
                 // A concurrent writer that got there first stored the same
                 // bytes, by definition — the name is the hash. But only if
-                // what is there now is the object, and not what this write
-                // was sent to replace.
-                if self.refresh_loose_held(id, kind, bytes) {
+                // what is there now is a file of this object's length, and
+                // not what this write was sent to replace.
+                if self.refresh_loose_held(id, bytes) {
                     Ok(path)
                 } else {
                     Err(io_err("publish object")(e))
@@ -843,9 +917,11 @@ impl ObjectStore for FsObjectStore {
         // no bytes to store. It does have something to say: whoever stores an
         // object is about to reference it, and collection tells a transaction
         // in flight from garbage by how recently its objects were written. So
-        // the file's timestamp is brought forward — best effort, because an
-        // object that could not be touched is still stored.
-        if self.refresh_loose(&id, kind, bytes) {
+        // the file's timestamp is brought forward if it is not recent — best
+        // effort, because an object that could not be touched is still
+        // stored. The whole of it is one `stat` in the usual case: a store
+        // is handed objects it already has all the time.
+        if self.refresh_loose(&id, bytes) {
             return Ok(id);
         }
         // Only the loose file is consulted. An object that is already in a
@@ -865,29 +941,24 @@ impl ObjectStore for FsObjectStore {
     }
 
     fn has_object(&self, id: &ObjectId) -> Result<bool> {
-        if self.loose_path(id).exists() {
-            return Ok(true);
-        }
-        self.has_packed(id)
+        let path = self.loose_path(id);
+        Ok(self
+            .read_through(
+                false,
+                || Ok(path.exists().then_some(())),
+                |packs| Ok(packs.holds(id).then_some(())),
+            )?
+            .is_some())
     }
 
     fn get_object(&self, id: &ObjectId) -> Result<StoredObject> {
-        match self.get_loose(id) {
-            Ok(Some(object)) => Ok(object),
-            Ok(None) => match self.read_packed(id)? {
-                Some(object) => Ok(object),
-                None => Err(ObjectError::NotFound(id.to_hex())),
-            },
-            // A loose copy that does not read is not the last word while a
-            // pack holds the object too. A second write of a packed object
-            // leaves exactly that, when the power goes before it is flushed:
-            // a file under the right name with nothing sound in it, in front
-            // of a copy that was durable all along.
-            Err(damaged) => match self.read_packed(id) {
-                Ok(Some(object)) => Ok(object),
-                _ => Err(damaged),
-            },
-        }
+        // A loose copy that does not read is not the last word while a pack
+        // holds the object too. A second write of a packed object leaves
+        // exactly that, when the power goes before it is flushed: a file
+        // under the right name with nothing sound in it, in front of a copy
+        // that was durable all along.
+        self.read_through(false, || self.get_loose(id), |packs| packs.read(id))?
+            .ok_or_else(|| ObjectError::NotFound(id.to_hex()))
     }
 
     fn verify_object(&self, id: &ObjectId) -> Result<VerifyResult> {
@@ -917,23 +988,25 @@ impl ObjectStore for FsObjectStore {
 /// the disk at all.
 impl GraphSource for FsObjectStore {
     fn lookup(&self, id: &ObjectId) -> Result<Option<ObjectNode>> {
-        match self.lookup_loose(id) {
-            // A payload's loose file was not read past its header, so its
-            // size is only what the file happens to measure. A pack that
-            // holds the object too knows the size for a fact, and asking it
-            // touches no disk.
-            Ok(Some(node)) if node.kind.is_payload() => {
-                Ok(Some(self.packed_node_if_known(id).unwrap_or(node)))
-            }
-            Ok(Some(node)) => Ok(Some(node)),
-            Ok(None) => self.lookup_packed(id),
-            // As for a read: a loose copy that cannot be made sense of does
-            // not hide a packed one that can.
-            Err(damaged) => match self.lookup_packed(id) {
-                Ok(Some(node)) => Ok(Some(node)),
-                _ => Err(damaged),
+        // As for a read: a loose copy that cannot be made sense of does not
+        // hide a packed one that can.
+        self.read_through(
+            false,
+            || {
+                Ok(self.lookup_loose(id)?.map(|node| {
+                    // A payload's loose file was not read past its header,
+                    // so its size is only what the file happens to measure.
+                    // A pack that holds the object too knows the size for a
+                    // fact, and asking it touches no disk.
+                    if node.kind.is_payload() {
+                        self.packed_node_if_known(id).unwrap_or(node)
+                    } else {
+                        node
+                    }
+                }))
             },
-        }
+            |packs| packs.node(id, self.limits),
+        )
     }
 }
 

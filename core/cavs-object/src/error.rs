@@ -4,7 +4,9 @@ use crate::id::ObjectKind;
 
 pub type Result<T> = std::result::Result<T, ObjectError>;
 
+/// More kinds of error may be added: match with a wildcard arm.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ObjectError {
     #[error("truncated object: ran out of bytes reading {0}")]
     Truncated(&'static str),

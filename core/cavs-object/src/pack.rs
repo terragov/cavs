@@ -68,17 +68,31 @@
 //! only loose objects, and must never be pointed at a store that has any.
 //!
 //! One caveat belongs here rather than in a footnote. A repack, a compaction,
-//! a collection and a removal each assume nobody else is rearranging the same
-//! store. Within one [`FsObjectStore`] that is enforced; between two
-//! processes it is the business of whatever already keeps two writers off the
-//! same references. A second handle that only reads and writes objects needs
-//! no such care: it notices the packs directory changed and reads it again.
+//! an unpack, a collection and a removal each assume nobody else is
+//! rearranging the same store. Within one [`FsObjectStore`] that is enforced,
+//! by a lock each of them holds from start to finish — a collection from
+//! before it marks, so a removal through the same handle waits for it.
+//! Between two processes it is the business of whatever already keeps two
+//! writers off the same references.
+//!
+//! A second handle that only reads and writes objects needs no such care,
+//! and neither does a reader through the handle that is doing the
+//! rearranging. An object being moved is in two places before it is in one,
+//! and a read that finds it in neither looks again unless the packs it asked
+//! were its handle's before it looked for the loose file and are still what
+//! the directory holds. What tells a handle the directory changed is its
+//! timestamp, and close to a change the files in it, compared by name and by
+//! which file each name points at — a pack written over under its own name
+//! is the same bytes with a new age, and is opened again. For that
+//! comparison to mean anything, no pack is deleted within a tick of the
+//! directory's clock of the last change to it, and the directory itself is
+//! never removed once it exists.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -87,7 +101,7 @@ use crate::error::{ObjectError, Result};
 use crate::id::{HashAlgorithm, ObjectId, ObjectKind};
 use crate::store::{
     io_err, sync_directory, sync_directory_strictly, sync_file, writer_suffix, Durability,
-    FsObjectStore, StoredObject, Taken, UnreadPacks, STORE_FORMAT_V1,
+    FsObjectStore, StoredObject, Taken, UnreadPacks, STORE_FORMAT_V1, STORE_FORMAT_V2,
 };
 use crate::walk::ObjectNode;
 
@@ -616,9 +630,38 @@ impl Pack {
     }
 
     /// When the pack was written. Asked of the open file, so the answer
-    /// outlives the pack's name.
+    /// outlives the pack's name; a scan makes sure the open file is still the
+    /// one the name points at, see [`Pack::is_the_file_at_its_name`].
     fn written_at(&self) -> Option<SystemTime> {
         self.file.metadata().ok()?.modified().ok()
+    }
+
+    /// Is the file this pack has open still the one under its name?
+    ///
+    /// A pack is named for its content, so the same name is the same bytes —
+    /// but not the same file. Storing an object again and repacking it can
+    /// write the very pack that held it, and that one is published over the
+    /// old under a younger timestamp. A handle that kept the old file open
+    /// would go on reading the right bytes from it and the wrong age, and
+    /// the age is what a collection decides by.
+    fn is_the_file_at_its_name(&self) -> bool {
+        let (Ok(named), Ok(open)) = (fs::metadata(&self.pack_path), self.file.metadata()) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            named.dev() == open.dev() && named.ino() == open.ino()
+        }
+        // Without a file number to compare, what would differ between the
+        // old file and a new one: the timestamp is the thing that matters
+        // here, and two files that agree on it give the same answer.
+        #[cfg(not(unix))]
+        {
+            named.len() == open.len()
+                && named.modified().ok() == open.modified().ok()
+                && named.created().ok() == open.created().ok()
+        }
     }
 
     /// Record that `id` is no longer in this pack. Returns whether it was.
@@ -731,9 +774,57 @@ pub(crate) struct PackSet {
     /// there was no directory.
     directory_mtime: Option<SystemTime>,
     scanned_at: SystemTime,
+    /// Set once the directory has been found unchanged at a moment its
+    /// timestamp could no longer hide a change: from then on the timestamp
+    /// alone is proof.
+    settled: AtomicBool,
     /// Every pack file the directory held, indexes, packs and tombstones.
-    listing: BTreeSet<String>,
+    listing: Listing,
     ignored: Vec<Ignored>,
+}
+
+/// The pack files in a directory by name, each with what tells the file from
+/// another that takes its name.
+type Listing = BTreeMap<String, FileMark>;
+
+/// What a directory listing says of a file without a call per file: where it
+/// can, the file's number, which a file written over this one cannot share
+/// while anything still has this one open.
+#[cfg(unix)]
+type FileMark = u64;
+#[cfg(not(unix))]
+type FileMark = (u64, Option<SystemTime>, Option<SystemTime>);
+
+fn file_mark(entry: &fs::DirEntry) -> FileMark {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirEntryExt as _;
+        entry.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        entry.metadata().map_or((0, None, None), |metadata| {
+            (
+                metadata.len(),
+                metadata.modified().ok(),
+                metadata.created().ok(),
+            )
+        })
+    }
+}
+
+/// Is `at` too soon after a change stamped `changed` for a second change to
+/// have been given a different stamp?
+fn within_a_tick(changed: SystemTime, at: SystemTime) -> bool {
+    let whole_second = changed
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .is_ok_and(|since| since.subsec_nanos() == 0);
+    let tick = if whole_second {
+        UNSETTLED_COARSE
+    } else {
+        UNSETTLED_FINE
+    };
+    changed.checked_add(tick).is_none_or(|settled| at < settled)
 }
 
 /// A pack that is in the directory and is not being read.
@@ -767,7 +858,8 @@ impl PackSet {
             packs: Vec::new(),
             directory_mtime: None,
             scanned_at: SystemTime::UNIX_EPOCH,
-            listing: BTreeSet::new(),
+            settled: AtomicBool::new(false),
+            listing: Listing::new(),
             ignored: Vec::new(),
         }
     }
@@ -796,30 +888,22 @@ impl PackSet {
     }
 
     /// Was this scan made too soon after the directory last changed for the
-    /// directory's timestamp to prove it has not changed again?
+    /// directory's timestamp to prove it has not changed again? Not once a
+    /// later look has settled it.
     fn unsettled(&self) -> bool {
-        self.directory_mtime.is_some_and(|changed| {
-            let whole_second = changed
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .is_ok_and(|since| since.subsec_nanos() == 0);
-            let tick = if whole_second {
-                UNSETTLED_COARSE
-            } else {
-                UNSETTLED_FINE
-            };
-            changed
-                .checked_add(tick)
-                .is_none_or(|settled| self.scanned_at < settled)
-        })
+        !self.settled.load(Ordering::Acquire)
+            && self
+                .directory_mtime
+                .is_some_and(|changed| within_a_tick(changed, self.scanned_at))
     }
 
-    fn holds(&self, id: &ObjectId) -> bool {
+    pub(crate) fn holds(&self, id: &ObjectId) -> bool {
         self.packs.iter().any(|pack| pack.find_live(id).is_some())
     }
 
     /// Read an object from whichever pack holds a copy that verifies. A
     /// damaged copy is an error only when there is no sound one behind it.
-    fn read(&self, id: &ObjectId) -> Result<Option<StoredObject>> {
+    pub(crate) fn read(&self, id: &ObjectId) -> Result<Option<StoredObject>> {
         let mut failure = None;
         for pack in &self.packs {
             let Some(entry) = pack.find_live(id) else {
@@ -833,7 +917,7 @@ impl PackSet {
         failure.map_or(Ok(None), Err)
     }
 
-    fn node(&self, id: &ObjectId, limits: DecodeLimits) -> Result<Option<ObjectNode>> {
+    pub(crate) fn node(&self, id: &ObjectId, limits: DecodeLimits) -> Result<Option<ObjectNode>> {
         let mut failure = None;
         for pack in &self.packs {
             let Some(entry) = pack.find_live(id) else {
@@ -849,7 +933,7 @@ impl PackSet {
 
     /// The newest pack holding `id`, by when it was written. `Some(None)` is
     /// a pack that holds it on a platform that keeps no timestamps.
-    fn written_at(&self, id: &ObjectId) -> Option<Option<SystemTime>> {
+    pub(crate) fn written_at(&self, id: &ObjectId) -> Option<Option<SystemTime>> {
         let mut found = None;
         for pack in &self.packs {
             if pack.find_live(id).is_some() {
@@ -866,6 +950,7 @@ impl PackSet {
 
 /// How to run a repack.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RepackOptions {
     /// Only loose objects written at least this long ago are packed. An
     /// object about to be removed again is cheaper to remove as a file than
@@ -919,6 +1004,7 @@ impl RepackOptions {
 
 /// Why a repack left a loose object where it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RepackSkip {
     /// The loose file does not read back as the object it is named for, and
     /// no pack holds a sound copy. It was not packed: a pack must never give
@@ -946,6 +1032,7 @@ impl std::fmt::Display for RepackSkip {
 
 /// What a repack did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RepackReport {
     pub dry_run: bool,
     /// Objects written into new packs.
@@ -979,6 +1066,7 @@ pub struct RepackReport {
 
 /// How to run a compaction.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CompactOptions {
     /// A pack is rewritten once this share of its bytes belongs to removed
     /// objects.
@@ -1046,6 +1134,7 @@ impl CompactOptions {
 
 /// What a compaction did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CompactReport {
     pub dry_run: bool,
     /// Packs that were chosen and are gone.
@@ -1072,6 +1161,7 @@ pub struct CompactReport {
 
 /// How to run an unpack.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct UnpackOptions {
     /// Report what would happen and change nothing.
     pub dry_run: bool,
@@ -1085,6 +1175,7 @@ impl UnpackOptions {
 
 /// What an unpack did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UnpackReport {
     pub dry_run: bool,
     /// Objects written out as loose files.
@@ -1104,6 +1195,7 @@ pub struct UnpackReport {
 
 /// What a store's objects are kept in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PackStats {
     pub packs: u64,
     /// Objects readable from a pack. One held by two packs counts twice.
@@ -1248,20 +1340,64 @@ fn write_index(temporary: &Path, index: &[u8]) -> Result<()> {
 ///
 /// Where the name is taken and cannot be replaced — Windows refuses while
 /// another program holds the old file open — the file already there is
-/// accepted if it ends in the same checksum: both formats end in a hash of
-/// everything before it, so the same ending is the same file.
+/// accepted if it is the same file, whole: see [`already_placed`].
 fn place(temporary: &Path, destination: &Path, what: &'static str) -> Result<()> {
     let Err(e) = fs::rename(temporary, destination) else {
         return Ok(());
     };
-    let ending = |path: &Path| -> Option<Vec<u8>> {
-        let raw = fs::read(path).ok()?;
-        (raw.len() >= CHECKSUM_LEN).then(|| raw[raw.len() - CHECKSUM_LEN..].to_vec())
-    };
-    match (ending(temporary), ending(destination)) {
-        (Some(new), Some(old)) if new == old => Ok(()),
-        _ => Err(io_err(what)(e)),
+    if already_placed(temporary, destination) {
+        Ok(())
+    } else {
+        Err(io_err(what)(e))
     }
+}
+
+/// Does `destination` already hold what `temporary` holds?
+///
+/// Both formats end in a hash of everything before it, so two files with the
+/// same ending are the same file — provided the one already there still is
+/// what its ending says. It is about to stand in for a file that was just
+/// synced, and for the objects that will be deleted on the strength of it, so
+/// it is read from end to end and its own checksum worked out, not taken from
+/// its last bytes.
+fn already_placed(temporary: &Path, destination: &Path) -> bool {
+    let ending = |path: &Path| -> Option<[u8; CHECKSUM_LEN]> {
+        let mut file = fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        file.seek(SeekFrom::Start(len.checked_sub(CHECKSUM_LEN as u64)?))
+            .ok()?;
+        let mut ending = [0u8; CHECKSUM_LEN];
+        file.read_exact(&mut ending).ok()?;
+        Some(ending)
+    };
+    match (ending(temporary), sound_ending(destination)) {
+        (Some(new), Some(old)) => new == old,
+        _ => false,
+    }
+}
+
+/// The checksum a pack or an index ends in, if everything before it hashes
+/// to it.
+fn sound_ending(path: &Path) -> Option<[u8; CHECKSUM_LEN]> {
+    let file = fs::File::open(path).ok()?;
+    let body = file
+        .metadata()
+        .ok()?
+        .len()
+        .checked_sub(CHECKSUM_LEN as u64)?;
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let mut hasher = cavs_hash::Hasher::new();
+    let mut left = body;
+    let mut block = vec![0u8; 1 << 16];
+    while left > 0 {
+        let want = left.min(block.len() as u64) as usize;
+        reader.read_exact(&mut block[..want]).ok()?;
+        hasher.update(&block[..want]);
+        left -= want as u64;
+    }
+    let mut ending = [0u8; CHECKSUM_LEN];
+    reader.read_exact(&mut ending).ok()?;
+    (hasher.finalize() == ending).then_some(ending)
 }
 
 /// The 32 hex characters between `pack-` and `suffix` in a file name.
@@ -1271,18 +1407,20 @@ fn pack_name<'a>(file_name: &'a str, suffix: &str) -> Option<&'a str> {
 }
 
 /// The name of every pack file in a directory: indexes, packs, tombstones.
-fn pack_listing(directory: &Path) -> Result<BTreeSet<String>> {
+fn pack_listing(directory: &Path) -> Result<Listing> {
+    #[cfg(test)]
+    read_probe::listed();
     let listing = match fs::read_dir(directory) {
         Ok(listing) => listing,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Listing::new()),
         Err(e) => return Err(io_err("scan the packs directory")(e)),
     };
-    let mut names = BTreeSet::new();
+    let mut names = Listing::new();
     for entry in listing {
         let entry = entry.map_err(io_err("scan the packs directory"))?;
         let file_name = entry.file_name().to_string_lossy().to_string();
         if file_name.starts_with("pack-") {
-            names.insert(file_name);
+            names.insert(file_name, file_mark(&entry));
         }
     }
     Ok(names)
@@ -1357,18 +1495,11 @@ impl FsObjectStore {
     /// directory's timestamp. A miss costs one `stat` to find out.
     fn packs_after_miss(&self, seen: &Arc<PackSet>) -> Result<Option<Arc<PackSet>>> {
         let asked = self.scan_clock.fetch_add(1, Ordering::SeqCst) + 1;
-        let directory = self.packs_directory();
         // A pack that could not be read is tried again every time it might
         // have held the answer: the reason may have been a passing one — too
         // many open files, a permission since restored — and "not found"
         // would be a lie for as long as it was believed.
-        let unchanged = seen.ignored.is_empty()
-            && directory_mtime(&directory)? == seen.directory_mtime
-            // Too soon after a change for the timestamp to rule out another:
-            // the names in the directory are compared instead. A pack that
-            // came or went, or tombstones that were cleared, show there.
-            && (!seen.unsettled() || pack_listing(&directory)? == seen.listing);
-        if unchanged {
+        if seen.ignored.is_empty() && self.directory_is_as(seen)? {
             let current = self.current_packs();
             return Ok((current.began != seen.began).then_some(current));
         }
@@ -1383,12 +1514,44 @@ impl FsObjectStore {
         self.scan_packs(&scanning, &[]).map(Some)
     }
 
+    /// Is the packs directory still what `seen` read?
+    fn directory_is_as(&self, seen: &PackSet) -> Result<bool> {
+        let directory = self.packs_directory();
+        let stamped = directory_mtime(&directory)?;
+        if stamped != seen.directory_mtime {
+            return Ok(false);
+        }
+        if !seen.unsettled() {
+            return Ok(true);
+        }
+        // Too soon after a change for the timestamp to rule out another: the
+        // files in the directory are compared instead. A pack that came or
+        // went, one written over under its own name, tombstones that were
+        // cleared — each shows there.
+        let now = SystemTime::now();
+        if pack_listing(&directory)? != seen.listing {
+            return Ok(false);
+        }
+        // That listing was taken after `now`. If `now` is already past the
+        // moment a further change would have had to show in the timestamp,
+        // the timestamp is proof from here on, and this view stops paying
+        // for a listing on every miss. Without this a view read right after
+        // a change — which is every view of the handle that made the change
+        // — would never be anything but too soon.
+        if stamped.is_none_or(|changed| !within_a_tick(changed, now)) {
+            seen.settled.store(true, Ordering::Release);
+        }
+        Ok(true)
+    }
+
     /// Read the packs directory and make the result this handle's view.
     ///
-    /// A pack already open is kept, not opened again: its name is the hash
-    /// of its content, so the same name is the same pack. `republished`
-    /// names the exceptions, packs just written over, whose old handle may
-    /// be on a damaged file the new one replaced.
+    /// A pack already open is kept, not opened again, as long as the file it
+    /// has open is the one its name still points at: its name is the hash of
+    /// its content, so the same name is the same bytes, but a pack written
+    /// over under its own name is a new file with a new age. `republished`
+    /// names packs to open again whatever they look like — ones this handle
+    /// has just written over, or given an index.
     fn scan_packs(
         &self,
         _scanning: &MutexGuard<'_, ()>,
@@ -1408,6 +1571,7 @@ impl FsObjectStore {
                 packs: Vec::new(),
                 directory_mtime: before,
                 scanned_at: SystemTime::now(),
+                settled: AtomicBool::new(false),
                 listing: pack_listing(&directory)?,
                 ignored: Vec::new(),
             };
@@ -1427,7 +1591,7 @@ impl FsObjectStore {
             // what it held.
             let names: BTreeSet<String> = view
                 .listing
-                .iter()
+                .keys()
                 .filter_map(|file_name| {
                     pack_name(file_name, ".idx").or_else(|| pack_name(file_name, ".pack"))
                 })
@@ -1440,7 +1604,7 @@ impl FsObjectStore {
                     .packs
                     .iter()
                     .find(|pack| pack.name == name)
-                    .filter(|_| !fresh);
+                    .filter(|pack| !fresh && pack.is_the_file_at_its_name());
                 if let Some(pack) = kept {
                     match pack.reload_tombstones() {
                         Ok(()) => view.packs.push(pack.clone()),
@@ -1491,34 +1655,115 @@ impl FsObjectStore {
             }
         };
         let set = Arc::new(set);
-        *self.packs.write().unwrap_or_else(|e| e.into_inner()) = set.clone();
+        {
+            let mut current = self.packs.write().unwrap_or_else(|e| e.into_inner());
+            *current = set.clone();
+            // After the view is in place, never before: a read that sees the
+            // count unchanged concludes the view it then picks up is the one
+            // that was there all along.
+            self.view_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(set)
     }
 
-    /// Ask the packs a question, and ask once more against a fresh view if
-    /// the answer was no and the directory has changed.
+    /// Answer a question about one object from its loose file or, failing
+    /// that, from the packs: `Ok(None)` only if the object was in neither at
+    /// one and the same moment.
     ///
-    /// "No" is only an answer when every pack in the directory was asked.
-    /// While one of them cannot be read the object may be in it, and saying
-    /// it is not in the store would send a caller off to act on that — a
-    /// collection, to delete everything the missing object referred to.
-    fn in_packs<T>(&self, look: impl Fn(&PackSet) -> Result<Option<T>>) -> Result<Option<T>> {
-        let packs = self.packs_cached()?;
-        let first = look(&packs);
-        if let Ok(Some(found)) = first {
-            return Ok(Some(found));
-        }
-        let (packs, answer) = match self.packs_after_miss(&packs)? {
-            Some(fresh) => {
-                let again = look(&fresh);
-                (fresh, again)
+    /// Looking in one place and then the other is not that. Objects move — a
+    /// repack takes them from loose files into a pack, an unpack takes them
+    /// back — and a read that looked for the loose file before an unpack and
+    /// at the packs after it would find the object in neither, though it was
+    /// in the store throughout. A collection that was told so of a tree
+    /// would delete everything under it.
+    ///
+    /// So absence is only reported for a view of the packs that was already
+    /// this handle's before the loose file was looked for, and is still what
+    /// the directory holds afterwards. Then nothing moved in between, and
+    /// the two looks describe one moment. If the view was replaced, or the
+    /// directory changed, both looks are taken again.
+    ///
+    /// `current` asks for the directory to be looked at before the packs
+    /// answer at all, for a question whose answer can change under a view
+    /// that still finds the object: its age.
+    ///
+    /// "No" is also only an answer when every pack in the directory was
+    /// asked. While one of them cannot be read the object may be in it, and
+    /// the answer is [`ObjectError::UnreadablePack`].
+    pub(crate) fn read_through<T>(
+        &self,
+        current: bool,
+        loose: impl Fn() -> Result<Option<T>>,
+        packed: impl Fn(&PackSet) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        // A view known to have been this handle's before the next look at
+        // the loose file.
+        let mut earlier: Option<Arc<PackSet>> = None;
+        loop {
+            let epoch = self.view_epoch.load(Ordering::SeqCst);
+            let damaged = match loose() {
+                Ok(Some(found)) => return Ok(Some(found)),
+                Ok(None) => None,
+                // Not the last word while a pack may hold a copy that reads.
+                Err(e) => Some(e),
+            };
+            #[cfg(test)]
+            read_probe::between_the_looks();
+            let (view, mut predates) = match earlier.take() {
+                Some(view) => (view, true),
+                None if current => (self.packs_now()?, false),
+                None => (self.packs_cached()?, false),
+            };
+            let answer = packed(&view);
+            if let Ok(Some(found)) = answer {
+                return Ok(Some(found));
             }
-            None => (packs, first),
-        };
-        match (answer, packs.unreadable()) {
-            (Ok(None), Some(unreadable)) => Err(unreadable),
-            (answer, _) => answer,
+            match self.packs_after_miss(&view)? {
+                // The directory is as this view read it.
+                None => {
+                    // No view was put in place since before the loose file
+                    // was looked for, so this one was there then.
+                    predates |= self.view_epoch.load(Ordering::SeqCst) == epoch;
+                    if predates {
+                        return damaged.map_or(answer, Err);
+                    }
+                    earlier = Some(view);
+                }
+                Some(fresh) => {
+                    // A pack that could not be read was tried again, and
+                    // still cannot be. One more look in each place, and then
+                    // that is the answer: reading the directory again would
+                    // find the same for as long as the pack is there.
+                    if !view.ignored.is_empty() {
+                        if let Some(unreadable) = fresh.unreadable() {
+                            let again = packed(&fresh);
+                            if let Ok(Some(found)) = again {
+                                return Ok(Some(found));
+                            }
+                            return match (loose(), again) {
+                                (Ok(Some(found)), _) => Ok(Some(found)),
+                                (Err(damaged), _) => Err(damaged),
+                                (Ok(None), Ok(_)) => Err(unreadable),
+                                (Ok(None), Err(e)) => Err(e),
+                            };
+                        }
+                    }
+                    earlier = Some(fresh);
+                }
+            }
         }
+    }
+
+    /// How many times this handle has replaced its view of the packs.
+    pub(crate) fn view_epoch(&self) -> u64 {
+        self.view_epoch.load(Ordering::SeqCst)
+    }
+
+    /// The packs as they are now, and how many views this handle had had by
+    /// then: for a caller that will later ask whether the packs changed.
+    pub(crate) fn packs_now_counted(&self) -> Result<u64> {
+        self.packs_now()?;
+        Ok(self.view_epoch())
     }
 
     /// The packs as they are, for a caller about to delete something — or an
@@ -1582,30 +1827,10 @@ impl FsObjectStore {
         Ok(names.len() as u64)
     }
 
-    pub(crate) fn has_packed(&self, id: &ObjectId) -> Result<bool> {
-        Ok(self
-            .in_packs(|packs| Ok(packs.holds(id).then_some(())))?
-            .is_some())
-    }
-
-    pub(crate) fn read_packed(&self, id: &ObjectId) -> Result<Option<StoredObject>> {
-        self.in_packs(|packs| packs.read(id))
-    }
-
-    pub(crate) fn lookup_packed(&self, id: &ObjectId) -> Result<Option<ObjectNode>> {
-        self.in_packs(|packs| packs.node(id, self.limits))
-    }
-
     /// What the packs this handle has already read say about an object,
     /// without looking for new ones.
     pub(crate) fn packed_node_if_known(&self, id: &ObjectId) -> Option<ObjectNode> {
         self.packs_cached().ok()?.node(id, self.limits).ok()?
-    }
-
-    pub(crate) fn packed_written_at(&self, id: &ObjectId) -> Result<Option<SystemTime>> {
-        Ok(self
-            .in_packs(|packs| Ok(packs.written_at(id)))?
-            .unwrap_or(None))
     }
 
     /// Add every object readable from a pack to `out`. Returns the packs
@@ -1873,6 +2098,27 @@ impl FsObjectStore {
         // ones go — each one checked against the packs as they now are, so
         // that no mistake above this line can cost an object.
         let packs = self.current_packs();
+        // Durable is not left to whoever wrote a pack. One that an earlier
+        // repack placed and then failed to make durable — the directory
+        // would not sync, or the process died first — is a pack this one
+        // finds already holding its objects and has nothing to write for.
+        // So every pack a loose file is about to be deleted in favour of is
+        // forced down here, by this repack, unless this repack has just
+        // done that in publishing it.
+        // What it wrote itself it relies on its own packs for; only the
+        // files found to be duplicates lean on a pack from before.
+        let relied_on: Vec<&Arc<Pack>> = packs
+            .packs
+            .iter()
+            .filter(|pack| {
+                !published.contains(&pack.name)
+                    && removable[..duplicates]
+                        .iter()
+                        .chain(&damaged)
+                        .any(|(id, _)| pack.find_live(id).is_some())
+            })
+            .collect();
+        self.make_durable(&relied_on, &published)?;
         for (index, (id, listed)) in removable.iter().enumerate() {
             if !packs.holds(id) {
                 return Err(ObjectError::Corrupt(format!(
@@ -1902,6 +2148,69 @@ impl FsObjectStore {
             }
         }
         Ok(report)
+    }
+
+    /// Wait until a change to the packs directory is sure to show in its
+    /// timestamp. Called before a pack is deleted.
+    ///
+    /// A reader on another handle learns that the packs changed from the
+    /// directory's timestamp, and close to a change from the names in it. A
+    /// pack that arrived and left again inside one tick of the filesystem's
+    /// clock would leave both exactly as they were, and that reader would
+    /// take a view from before the pack for a view of the whole time in
+    /// between — the time in which an object was in that pack and nowhere
+    /// else. So no pack is deleted until the directory's last change is at
+    /// least a tick old. Arrivals need no such care: a pack that replaces
+    /// one a reader has open is another file, and shows as one.
+    fn let_the_directory_settle(&self) {
+        let directory = self.packs_directory();
+        let give_up = Instant::now() + UNSETTLED_COARSE + UNSETTLED_FINE;
+        while let Ok(Some(changed)) = directory_mtime(&directory) {
+            if !within_a_tick(changed, SystemTime::now()) || Instant::now() >= give_up {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Force down the packs something is about to be deleted in favour of:
+    /// each pack file, its index, and the directory that names them.
+    ///
+    /// `published` names the packs this operation has itself just written,
+    /// synced and named, directory included; those are not done twice.
+    fn make_durable(&self, packs: &[&Arc<Pack>], published: &[String]) -> Result<()> {
+        let mut any = false;
+        for pack in packs {
+            if published.contains(&pack.name) {
+                continue;
+            }
+            any = true;
+            for (path, what) in [
+                (&pack.pack_path, "sync pack"),
+                (&pack.index_path, "sync pack index"),
+            ] {
+                // Write access, as for an object: Windows will not sync a
+                // handle opened for reading.
+                match fs::OpenOptions::new()
+                    .read(true)
+                    .write(cfg!(windows))
+                    .open(path)
+                {
+                    Ok(file) => sync_file(&file, what)?,
+                    // A pack read without its index file: the pack says of
+                    // itself everything the index would.
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound && path == &pack.index_path => {
+                    }
+                    Err(e) => return Err(io_err("open pack for sync")(e)),
+                }
+            }
+        }
+        if any {
+            sync_directory_strictly(&self.packs_directory())?;
+            sync_directory_strictly(&self.root)?;
+        }
+        Ok(())
     }
 
     /// Give finished packs their names, make the names durable, and start
@@ -1952,6 +2261,12 @@ impl FsObjectStore {
             }
             names.push(pack.name.clone());
         }
+        // Another handle that was unpacking this store may have found it
+        // empty and written the format back while these packs were on their
+        // way in. It looks at the directory again after it writes, and this
+        // looks at the file again after it places: whichever of the two came
+        // second sees the other.
+        self.require_format_v2()?;
         // The names have to be durable before anything they replace is
         // deleted, and a directory that would not sync has not promised
         // that. The caller stops here, with its sources untouched.
@@ -2129,19 +2444,32 @@ impl FsObjectStore {
         // answer for has to be found in a pack that is staying — so that no
         // mistake above this line can cost an object.
         let staying = self.current_packs();
+        let mut relied_on: Vec<&Arc<Pack>> = Vec::new();
         for (id, source, _) in &live {
-            let covered = !retiring.contains(source)
-                || staying.packs.iter().any(|pack| {
-                    !retiring
-                        .iter()
-                        .any(|source| chosen[*source].name == pack.name)
-                        && pack.find_live(id).is_some()
-                });
-            if !covered {
+            if !retiring.contains(source) {
+                continue;
+            }
+            let cover = staying.packs.iter().find(|pack| {
+                !retiring
+                    .iter()
+                    .any(|source| chosen[*source].name == pack.name)
+                    && pack.find_live(id).is_some()
+            });
+            let Some(cover) = cover else {
                 return Err(ObjectError::Corrupt(format!(
                     "object {id} would not survive the compaction; nothing was retired"
                 )));
+            };
+            if !relied_on.iter().any(|pack| Arc::ptr_eq(pack, cover)) {
+                relied_on.push(cover);
             }
+        }
+        // As in a repack: a pack that is about to be the only place an
+        // object is has to be durable by this operation's own doing, and one
+        // that was here before it started has only somebody else's word.
+        self.make_durable(&relied_on, &published)?;
+        if !retiring.is_empty() {
+            self.let_the_directory_settle();
         }
         let scanning = self.scan_lock();
         for source in retiring {
@@ -2255,7 +2583,7 @@ impl FsObjectStore {
         let _maintenance = self.maintenance();
         let mut report = UnpackReport {
             dry_run: options.dry_run,
-            format: self.format(),
+            format: self.recorded_format()?,
             ..Default::default()
         };
         let packs = self.sound_packs_read_afresh()?;
@@ -2340,6 +2668,9 @@ impl FsObjectStore {
         }
 
         let directory = self.packs_directory();
+        if irreplaceable.len() < packs.packs.len() {
+            self.let_the_directory_settle();
+        }
         let emptied = {
             let scanning = self.scan_lock();
             for (source, pack) in packs.packs.iter().enumerate() {
@@ -2364,14 +2695,60 @@ impl FsObjectStore {
         // Only a store with no pack file of any kind left is a format 1
         // store again. The version goes down after the last pack is gone,
         // the mirror of going up before the first one arrives.
-        if emptied && self.format() != STORE_FORMAT_V1 {
+        if emptied && self.recorded_format()? != STORE_FORMAT_V1 {
             self.write_format(STORE_FORMAT_V1)?;
+            // Another handle may have been publishing a pack while that was
+            // written. It reads the format again after it places the pack,
+            // and this reads the directory again after it writes the format:
+            // whichever came second sees the other, and the store is not
+            // left saying it has no packs while it has one.
+            if !pack_listing(&directory)?.is_empty() {
+                self.write_format(STORE_FORMAT_V2)?;
+            }
         }
-        if emptied {
-            let _ = fs::remove_dir(&directory);
-        }
-        report.format = self.format();
+        // The directory itself stays, empty. A handle that read the store
+        // before it had any packs remembers that there was no directory, and
+        // would take there being none again for nothing having happened in
+        // between. An empty directory is nothing to a build from before
+        // packs, which never looks for it.
+        report.format = self.recorded_format()?;
         Ok(report)
+    }
+}
+
+/// Lets a test act between a read's look at the loose file and its look at
+/// the packs, which is where a read used to lose an object that moved.
+#[cfg(test)]
+pub(crate) mod read_probe {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static NEXT: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static LISTINGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(crate) fn listed() {
+        LISTINGS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// How many times this thread has listed a packs directory.
+    pub(crate) fn listings() -> u64 {
+        LISTINGS.with(|count| count.get())
+    }
+
+    /// Run `hook` in the middle of the next read on this thread, once.
+    pub(crate) fn before_the_packs_are_asked(hook: impl FnOnce() + 'static) {
+        NEXT.with(|next| *next.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(crate) fn between_the_looks() {
+        // Taken out first, so a read the hook makes does not run it again.
+        let hook = NEXT.with(|next| next.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 
@@ -3039,5 +3416,266 @@ mod tests {
         assert_eq!(store.remove_leftovers(Duration::ZERO).unwrap(), 0);
         assert_eq!(pack_files(&store, "pack").len(), 1);
         assert_eq!(pack_files(&store, "del").len(), 1);
+    }
+
+    /// A tree with nothing under it, for tests that look an object up as
+    /// well as read it.
+    fn leaf(body: &[u8]) -> ObjectEnvelope {
+        ObjectEnvelope::leaf(ObjectKind::Tree, body.to_vec()).unwrap()
+    }
+
+    type ReadOf = fn(&FsObjectStore, &ObjectId) -> bool;
+
+    /// Every way of asking a store about one object.
+    const READS: [(&str, ReadOf); 4] = [
+        ("get_object", |store, id| store.get_object(id).is_ok()),
+        ("has_object", |store, id| store.has_object(id).unwrap()),
+        ("lookup", |store, id| {
+            crate::walk::GraphSource::lookup(store, id)
+                .unwrap()
+                .is_some()
+        }),
+        ("object_written_at", |store, id| {
+            store.object_written_at(id).unwrap().is_some()
+        }),
+    ];
+
+    /// A read looks for a loose file and then asks the packs, and an unpack
+    /// moves an object from the packs to a loose file. Run between the two
+    /// looks, it leaves the read having looked in both places and found the
+    /// object in neither. The object was in the store the whole time, and
+    /// the read has to say so.
+    #[test]
+    fn a_read_an_unpack_overtakes_still_finds_the_object() {
+        let (_dir, store) = store();
+        let store = Arc::new(store);
+        let id = store
+            .put_envelope(&leaf(b"moved while looked for"))
+            .unwrap();
+        for (what, read) in READS {
+            store.repack(&RepackOptions::default()).unwrap();
+            assert!(!store.loose_path(&id).exists());
+            let unpacking = store.clone();
+            read_probe::before_the_packs_are_asked(move || {
+                unpacking.unpack(&UnpackOptions::default()).unwrap();
+            });
+            assert!(read(&store, &id), "{what}");
+            assert!(store.loose_path(&id).exists(), "{what}: nothing overtook");
+        }
+        // And one that was never there is still not there.
+        let absent = ObjectId::from_blake3([7; 32]);
+        store.repack(&RepackOptions::default()).unwrap();
+        for (what, read) in READS {
+            assert!(!read(&store, &absent), "{what}");
+        }
+    }
+
+    /// The same through two handles. The one that reads knew the store when
+    /// it had no packs at all, another packs the object and unpacks it again
+    /// around the read, and afterwards the store has no packs once more. To
+    /// the reader's eye nothing must look as it did before.
+    #[test]
+    fn a_read_finds_an_object_another_handle_packed_and_unpacked_around_it() {
+        let (_dir, store) = store();
+        let reader = FsObjectStore::open(store.root()).unwrap();
+        let absent = ObjectId::from_blake3([7; 32]);
+        assert!(!reader.has_object(&absent).unwrap());
+
+        let store = Arc::new(store);
+        let id = store.put_envelope(&leaf(b"packed elsewhere")).unwrap();
+        for (what, read) in READS {
+            store.repack(&RepackOptions::default()).unwrap();
+            assert!(!store.loose_path(&id).exists());
+            let unpacking = store.clone();
+            read_probe::before_the_packs_are_asked(move || {
+                unpacking.unpack(&UnpackOptions::default()).unwrap();
+            });
+            assert!(read(&reader, &id), "{what}");
+            assert!(store.loose_path(&id).exists(), "{what}: nothing overtook");
+            assert!(!read(&reader, &absent), "{what}");
+        }
+    }
+
+    /// A collection reads the whole graph before it deletes anything, and a
+    /// graph read while objects move is a graph with holes in it. Nothing
+    /// else through the handle rearranges the store from the first object
+    /// the mark reads to the last one the sweep deletes.
+    #[test]
+    fn a_collection_keeps_maintenance_out_from_its_mark_to_its_sweep() {
+        use crate::gc::{collect, GcOptions};
+        let (_dir, store) = store();
+        let store = Arc::new(store);
+        let root = store.put_envelope(&leaf(b"a root")).unwrap();
+        store.repack(&RepackOptions::default()).unwrap();
+
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let (marking, noted) = (store.clone(), seen.clone());
+        // The first thing the mark reads is the root, and it is not loose.
+        read_probe::before_the_packs_are_asked(move || {
+            *noted.lock().unwrap() = Some(marking.maintenance_is_running());
+        });
+        collect(&store, &|| Ok(vec![root]), &GcOptions::default()).unwrap();
+        assert_eq!(*seen.lock().unwrap(), Some(true));
+        assert!(!store.maintenance_is_running());
+    }
+
+    /// What another process does to the packs cannot be kept out. It can be
+    /// noticed: a collection whose mark was taken across such a change does
+    /// not act on it.
+    #[test]
+    fn a_collection_deletes_nothing_when_the_packs_changed_under_its_mark() {
+        use crate::gc::{collect, GcOptions};
+        let (_dir, store) = store();
+        let chunk = store.put_object(ObjectKind::Chunk, b"reached").unwrap();
+        let tree = store
+            .put_envelope(&ObjectEnvelope::new(ObjectKind::Tree, vec![chunk], Vec::new()).unwrap())
+            .unwrap();
+        let garbage = store.put_object(ObjectKind::Chunk, b"unreached").unwrap();
+        store.repack(&RepackOptions::default()).unwrap();
+        let no_grace = GcOptions::default().with_grace(Duration::ZERO);
+
+        // Another handle, standing in for another process: this one's lock
+        // does not hold it back.
+        let other = Arc::new(FsObjectStore::open(store.root()).unwrap());
+        read_probe::before_the_packs_are_asked(move || {
+            other.unpack(&UnpackOptions::default()).unwrap();
+        });
+        let report = collect(&store, &|| Ok(vec![tree]), &no_grace).unwrap();
+        assert!(report.aborted_because_packs_changed);
+        assert!(report.removed.is_empty());
+        assert!(report.missing_roots.is_empty());
+        assert_eq!(report.reachable, 2);
+        for id in [chunk, tree, garbage] {
+            assert!(store.get_object(&id).is_ok());
+        }
+
+        // Left alone, it does what it was asked.
+        let report = collect(&store, &|| Ok(vec![tree]), &no_grace).unwrap();
+        assert!(!report.aborted_because_packs_changed);
+        assert_eq!(report.removed, vec![garbage]);
+        assert!(store.get_object(&chunk).is_ok() && store.get_object(&tree).is_ok());
+    }
+
+    /// A repack that placed its pack and then could not make the name
+    /// durable has deleted nothing, and says so. The next repack finds the
+    /// pack already holding every loose object and has nothing to write —
+    /// and still may not delete anything until the pack, its index and the
+    /// directory have been forced down by that repack itself.
+    #[test]
+    fn a_repack_after_a_failed_one_syncs_the_pack_it_finds_before_deleting_for_it() {
+        use crate::store::sync_probe;
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                sync_probe::fail_directory_syncs(false);
+            }
+        }
+        let (_dir, store) = store();
+        let loose = |store: &FsObjectStore| {
+            let mut count = 0;
+            store
+                .for_each_loose(|_, _| {
+                    count += 1;
+                    Ok(())
+                })
+                .unwrap();
+            count
+        };
+        // Format 2 and a packs directory first, so the one directory sync
+        // left to fail is the one after the new pack is placed.
+        store.put_object(ObjectKind::Tree, b"first").unwrap();
+        store.repack(&RepackOptions::default()).unwrap();
+        for i in 0..20u8 {
+            store.put_object(ObjectKind::Tree, &[i]).unwrap();
+        }
+
+        let _restore = Restore;
+        sync_probe::fail_directory_syncs(true);
+        assert!(store.repack(&RepackOptions::default()).is_err());
+        assert_eq!(pack_files(&store, "pack").len(), 2, "the pack was placed");
+        assert_eq!(loose(&store), 20);
+        // Still failing, and nothing has made the new pack's name durable.
+        assert!(store.repack(&RepackOptions::default()).is_err());
+        assert_eq!(loose(&store), 20, "deleted for a pack nobody synced");
+
+        sync_probe::fail_directory_syncs(false);
+        let before = sync_probe::syncs();
+        let report = store.repack(&RepackOptions::default()).unwrap();
+        assert_eq!(report.packs_written, 0);
+        assert_eq!(report.duplicates_removed, 20);
+        assert_eq!(loose(&store), 0);
+        // The pack it relied on and that pack's index, and not the pack
+        // that held none of them.
+        assert_eq!(sync_probe::syncs(), before + 2);
+    }
+
+    /// A view read just after the directory changed cannot trust the
+    /// directory's timestamp, and compares the names in it on every miss
+    /// instead. That has to end once the change is old enough, or the
+    /// handle that packed a store pays for a listing on every object it
+    /// does not have for as long as it lives.
+    #[test]
+    fn a_view_read_just_after_a_change_stops_listing_the_directory() {
+        let (_dir, store) = store();
+        store.put_object(ObjectKind::Tree, b"packed").unwrap();
+        store.repack(&RepackOptions::default()).unwrap();
+        let view = store.current_packs();
+        assert!(view.unsettled(), "read right after the repack");
+        let absent = |i: u8| ObjectId::from_blake3([i; 32]);
+
+        // Long enough for either kind of filesystem clock.
+        let changed = view.directory_mtime.unwrap();
+        while within_a_tick(changed, SystemTime::now()) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let before = read_probe::listings();
+        assert!(!store.has_object(&absent(0)).unwrap());
+        assert_eq!(read_probe::listings(), before + 1, "one last comparison");
+        for i in 1..=50 {
+            assert!(!store.has_object(&absent(i)).unwrap());
+        }
+        assert_eq!(read_probe::listings(), before + 1);
+        assert!(Arc::ptr_eq(&view, &store.current_packs()), "the same view");
+        assert!(!view.unsettled());
+
+        // And a change after that is still seen, through another handle.
+        let other = FsObjectStore::open(store.root()).unwrap();
+        let id = other.put_object(ObjectKind::Tree, b"packed later").unwrap();
+        other.repack(&RepackOptions::default()).unwrap();
+        assert!(store.has_object(&id).unwrap());
+    }
+
+    /// Where a finished file cannot take a name that is in use, the file
+    /// already under the name is accepted in its place — if it is that file.
+    /// Ending in the same checksum is not being it.
+    #[test]
+    fn a_file_already_under_a_name_is_accepted_only_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = write_pack(
+            dir.path(),
+            &[
+                (ObjectKind::Tree, &b"one"[..]),
+                (ObjectKind::Tree, &b"two"[..]),
+            ],
+        );
+        let (pack_path, index_path, _) = Pack::paths(dir.path(), &name);
+        for placed in [&pack_path, &index_path] {
+            let whole = fs::read(placed).unwrap();
+            let copy = dir.path().join("copy");
+            fs::write(&copy, &whole).unwrap();
+            assert!(already_placed(&copy, placed));
+
+            // The same ending on a file that is not what it ends in.
+            let mut damaged = whole.clone();
+            damaged[PACK_HEADER_LEN as usize + 3] ^= 0x01;
+            fs::write(placed, &damaged).unwrap();
+            assert!(!already_placed(&copy, placed), "{}", placed.display());
+            for short in [0, CHECKSUM_LEN - 1, CHECKSUM_LEN] {
+                fs::write(placed, &whole[whole.len() - short..]).unwrap();
+                assert!(!already_placed(&copy, placed));
+            }
+            fs::write(placed, &whole).unwrap();
+            assert!(already_placed(&copy, placed));
+        }
     }
 }
