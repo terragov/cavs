@@ -6,6 +6,19 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **`cavs-object`: once a store has been repacked, no version of the crate
+  from before this one may open it.** Earlier versions read only loose
+  objects and never look at `info`, so they cannot refuse: they report every
+  packed object as not found, and a collection run by one deletes the loose
+  objects that were reachable only through packed ones. Upgrade every program
+  that opens a store before calling `repack` on it for the first time.
+  Upgrading alone changes nothing on disk — nothing packs a store unless
+  `repack` is called, and a store that is never repacked stays at format 1,
+  readable by both. To go back to an earlier version, call
+  `FsObjectStore::unpack` first and check that `UnpackReport::format` is 1.
+
 ### Changed
 
 - **`cavs-store`: closing a pack no longer reads it back.** A pack's id is the
@@ -19,21 +32,27 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   2.7 s to 2.0 s; writing and hashing side by side, a further 7%.
 
 - **`cavs-object`: `FsObjectStore::open` reads `info`** and refuses a layout
-  version it does not know with `ObjectError::UnsupportedFormat`. It used to
-  ignore the file.
+  version newer than it knows with `ObjectError::UnsupportedFormat`. It used
+  to ignore the file, so anything other than a whole `cavs-object-store <n>`
+  line with `n` of 2 or more — an empty file, zeros, a line someone added —
+  still opens as the format 1 store it always was.
 
 - **`cavs-object`: storing an object that is already there brings its
-  timestamp forward.** `put_object` returned without touching the file, so an
-  object written again by a transaction in flight looked as old as its first
-  copy, and a collection's grace period did not cover it. The loose file's
-  modification time is now set to the moment of the second write, and an
-  object held only in a pack is written loose again for the same reason.
-  `collect` sets a candidate's file aside before it reads that timestamp one
-  last time, which closes the moment between looking and deleting in which an
-  object stored again could still be removed.
+  timestamp forward, and checks that it is there.** `put_object` returned as
+  soon as a file of the right name existed. So an object written again by a
+  transaction in flight looked as old as its first copy, and a collection's
+  grace period did not cover it; and a file left empty by a power cut under
+  the right name was answered with "already stored". The second write now
+  compares the file with the bytes in hand, rewrites it if they differ, and
+  otherwise sets its modification time to now. `collect` reads that timestamp
+  and deletes under a lock the writer also holds, which closes the moment
+  between looking and deleting in which an object stored again through the
+  same handle could still be removed.
 
-- **`cavs-object`: `StoreVerifyReport` has an `ignored_packs` field**, and
-  `is_clean` is false while it is not empty.
+- **`cavs-object`: `ObjectError` has a new variant, `UnreadablePack`,** and
+  `StoreVerifyReport` a new field, `ignored_packs`; `is_clean` is false while
+  it is not empty. Code that matches `ObjectError` exhaustively, or builds a
+  `StoreVerifyReport` by hand, needs a line for each.
 
 ### Added
 
@@ -48,25 +67,42 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   objects into `packs/pack-<name>.pack` with an index beside each
   (`RepackOptions`: a minimum age, a pack size limit — 256 MiB by default — and
   a dry run), and deletes a loose file only once its pack and index are
-  durable and published. Writes are unchanged and still land loose; every
-  read (`get_object`, `has_object`, `lookup`, `list_objects`, `verify_all`,
-  walks, bundles, `collect`) looks at the loose file first and the packs
-  second, and a handle opened before another one repacked finds the new packs
-  on its next miss. An index that is damaged or belongs to another pack is
-  ignored and reported, never trusted. Removing a packed object appends a
-  checksummed tombstone to `pack-<name>.del`; `FsObjectStore::compact_packs`
-  (`CompactOptions`: rewrite a pack once 30% of it is dead, or forced, and
-  optionally fold small packs together) rewrites packs without what was
-  removed, publishing the replacement before it retires the original.
-  `FsObjectStore::pack_stats` reports packs, packed and loose objects, bytes
-  and tombstoned bytes. See the crate README for the format and the rules.
+  synced and published, whatever the store's `Durability`. Writes are
+  unchanged and still land loose; every read (`get_object`, `has_object`,
+  `lookup`, `list_objects`, `verify_all`, walks, bundles, `collect`) looks at
+  the loose file first and the packs second, and a handle opened before
+  another one repacked finds the new packs on its next miss. Nothing packs a
+  store unless `repack` is called.
+  - An index that is damaged, missing or belongs to another pack is never
+    trusted and never needed: it is worked out again from the pack, which
+    describes itself, and written back by the next repack or compaction
+    (`PackStats::packs_without_index`). A pack file is never deleted as a
+    leftover.
+  - A pack that cannot be read at all is an error, not an absence. While
+    there is one, an object the store does not find is
+    `ObjectError::UnreadablePack` instead of `NotFound`, `list_objects` and
+    `object_count` return that error instead of a list with holes in it, and
+    `collect`, `repack`, `compact_packs`, `unpack` and `remove_object` refuse
+    with it and delete nothing. The pack is tried again at the next lookup.
+  - Removing a packed object appends a checksummed tombstone to
+    `pack-<name>.del`; `FsObjectStore::compact_packs` (`CompactOptions`:
+    rewrite a pack once 30% of it is dead, or forced, and optionally fold
+    small packs together) rewrites packs without what was removed, publishing
+    the replacement before it retires the original.
+  - A loose copy that does not read back — what a second write of a packed
+    object leaves when the power goes before it is flushed — does not hide
+    the packed copy: reads fall through to the pack, and a repack deletes the
+    file.
+  - `FsObjectStore::pack_stats` reports packs, packed and loose objects,
+    bytes and tombstoned bytes. See the crate README for the format and the
+    rules.
 
-- **`cavs-object`: store format 2.** `info` is rewritten to
-  `cavs-object-store 2` before a store's first pack is published
-  (`STORE_FORMAT_V2`, `FsObjectStore::format`). **A store that has been
-  repacked needs this version of the crate or newer**: an older build does
-  not read packs and would report every packed object missing. A store that
-  is never repacked stays at version 1.
+- **`cavs-object`: store format 2, and `FsObjectStore::unpack`.** `info` is
+  rewritten to `cavs-object-store 2` before a store's first pack is published
+  (`STORE_FORMAT_V2`, `FsObjectStore::format`). `unpack` is the way back: it
+  writes every packed object out as a loose file, syncs them, deletes the
+  packs and, once none is left, returns `info` to format 1. See the upgrade
+  notes above.
 
 ## [1.8.0] — zstd 0.14, re-encoding repack, sync modes, cheaper ledger saves
 
