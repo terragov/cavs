@@ -402,9 +402,17 @@ fn a_loose_copy_cut_short_does_not_hide_the_packed_one() {
                 assert!(report.missing_roots.is_empty(), "{context}");
 
                 if then == "store it again" {
-                    // "Already there" has to mean the object is there.
+                    // A file of the wrong length is not the object, and
+                    // storing the object writes it. One of the right length
+                    // is not read to find out; the pack goes on answering.
+                    let torn = fs::read(&loose).unwrap();
                     store.put_object(*kind, bytes).unwrap();
-                    assert_eq!(fs::read(&loose).unwrap(), whole, "{context}");
+                    let expected = if torn.len() == whole.len() {
+                        &torn
+                    } else {
+                        &whole
+                    };
+                    assert_eq!(&fs::read(&loose).unwrap(), expected, "{context}");
                 } else {
                     let report = store.repack(&RepackOptions::default()).unwrap();
                     assert!(report.skipped.is_empty(), "{context}: {:?}", report.skipped);
@@ -422,10 +430,11 @@ fn a_loose_copy_cut_short_does_not_hide_the_packed_one() {
     }
 }
 
-/// The same torn file with no pack behind it: storing the object again has
-/// to store it, not answer that a file of that name exists.
+/// The same torn file with no pack behind it. A write cut short leaves a
+/// file that is empty or stops part way, and storing the object again has to
+/// store it, not answer that a file of that name exists.
 #[test]
-fn storing_an_object_again_repairs_a_loose_file_that_does_not_read() {
+fn storing_an_object_again_replaces_a_loose_file_of_the_wrong_length() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir.path().join("objects"));
     let bytes = b"written once, lost, and written again";
@@ -433,10 +442,15 @@ fn storing_an_object_again_repairs_a_loose_file_that_does_not_read() {
     let loose = loose_path(&store, &id);
     let whole = fs::read(&loose).unwrap();
 
-    let mut same_length = whole.clone();
-    let last = same_length.len() - 1;
-    same_length[last] ^= 0x01;
-    for torn in [Vec::new(), vec![0u8; whole.len()], same_length] {
+    let mut longer = whole.clone();
+    longer.push(0);
+    for torn in [
+        Vec::new(),
+        whole[..14].to_vec(),
+        whole[..whole.len() / 2].to_vec(),
+        whole[..whole.len() - 1].to_vec(),
+        longer,
+    ] {
         fs::write(&loose, &torn).unwrap();
         assert!(store.get_object(&id).is_err());
         assert_eq!(store.put_object(ObjectKind::Chunk, bytes).unwrap(), id);
@@ -444,20 +458,65 @@ fn storing_an_object_again_repairs_a_loose_file_that_does_not_read() {
         assert_eq!(store.get_object(&id).unwrap().bytes, bytes);
     }
 
-    // A sound file is left as it is, and only made younger.
+    // A file of the right length is taken for the object without being
+    // read: storing an object twice is one `stat`, not a read of the object.
+    // What is wrong inside such a file is for a read to refuse and for
+    // `verify_all` to report, and both do.
+    let mut flipped = whole.clone();
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0x01;
+    fs::write(&loose, &flipped).unwrap();
+    assert_eq!(store.put_object(ObjectKind::Chunk, bytes).unwrap(), id);
+    assert_eq!(fs::read(&loose).unwrap(), flipped);
+    assert!(store.get_object(&id).is_err());
+    assert_eq!(store.verify_all().unwrap().failures.len(), 1);
+    fs::write(&loose, &whole).unwrap();
+    assert!(store.verify_all().unwrap().is_clean());
+}
+
+/// Storing an object that is already there says it is in use, and a
+/// collection reads that off the file's timestamp. Said once it is said: the
+/// timestamp is brought forward when it is old, and left alone when it is
+/// recent, so a store that sees the same objects over and over is not
+/// writing metadata every time.
+#[test]
+fn storing_an_object_again_brings_only_an_old_timestamp_forward() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir.path().join("objects"));
+    let bytes = b"stored, and stored, and stored";
+    let id = store.put_object(ObjectKind::Chunk, bytes).unwrap();
+    let loose = loose_path(&store, &id);
+    let written = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+
+    backdate(&loose, Duration::from_secs(20));
+    let recent = written(&loose);
+    for _ in 0..3 {
+        store.put_object(ObjectKind::Chunk, bytes).unwrap();
+    }
+    assert_eq!(written(&loose), recent, "a recent timestamp was rewritten");
+
     backdate(&loose, Duration::from_secs(3600));
     store.put_object(ObjectKind::Chunk, bytes).unwrap();
-    assert_eq!(fs::read(&loose).unwrap(), whole);
-    let age = fs::metadata(&loose)
-        .unwrap()
-        .modified()
-        .unwrap()
-        .elapsed()
-        .unwrap();
+    let age = written(&loose).elapsed().unwrap();
     assert!(
-        age < Duration::from_secs(60),
+        age < Duration::from_secs(30),
         "not brought forward: {age:?}"
     );
+
+    // What the timestamp leaves unsaid, a collection allows for: an object
+    // stored again inside the grace period is kept, though its file looks
+    // older than the grace period is long.
+    backdate(&loose, Duration::from_secs(40));
+    store.put_object(ObjectKind::Chunk, bytes).unwrap();
+    assert!(written(&loose).elapsed().unwrap() >= Duration::from_secs(40));
+    let grace = GcOptions::default().with_grace(Duration::from_secs(10));
+    let report = collect(&store, &|| Ok(Vec::new()), &grace).unwrap();
+    assert!(report.removed.is_empty());
+    assert_eq!(report.kept_by_grace, 1);
+    // And no further than that.
+    backdate(&loose, Duration::from_secs(75));
+    let report = collect(&store, &|| Ok(Vec::new()), &grace).unwrap();
+    assert_eq!(report.removed, vec![id]);
 }
 
 /// A pack whose index was lost, by something other than this code, holding
@@ -657,7 +716,10 @@ fn unpacking_gives_back_a_store_a_build_without_packs_can_read() {
     );
     assert!(report.damaged.is_empty());
     assert_eq!(report.format, STORE_FORMAT_V1);
-    assert!(!root.join("packs").exists());
+    // The directory stays, with nothing in it: a build from before packs
+    // never looks there, and a handle that knew the store without one must
+    // not find it looking the same again.
+    assert!(fs::read_dir(root.join("packs")).unwrap().next().is_none());
     assert_eq!(
         fs::read_to_string(root.join("info")).unwrap(),
         "cavs-object-store 1\n"
