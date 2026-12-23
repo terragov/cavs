@@ -55,6 +55,12 @@ pub enum ObjectError {
     #[error("{0}")]
     Corrupt(String),
 
+    /// A pack is in the store and cannot be read, so the store cannot say
+    /// what is in it. Not the same as an object being absent: nothing may be
+    /// concluded, and nothing deleted, from what such a store does not find.
+    #[error("{pack} cannot be read: {reason}")]
+    UnreadablePack { pack: String, reason: String },
+
     #[error("the object graph contains a cycle through {0}")]
     CycleDetected(String),
 

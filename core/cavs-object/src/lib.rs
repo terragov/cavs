@@ -37,7 +37,7 @@ pub use negotiate::{
 };
 pub use pack::{
     CompactOptions, CompactReport, PackStats, RepackOptions, RepackReport, RepackSkip,
-    PACK_FORMAT_V1, PACK_INDEX_MAGIC, PACK_MAGIC,
+    UnpackOptions, UnpackReport, PACK_FORMAT_V1, PACK_INDEX_MAGIC, PACK_MAGIC,
 };
 pub use promise::{ObjectPresence, PromiseLog, Promises};
 pub use sign::{

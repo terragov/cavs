@@ -29,10 +29,10 @@
 //! [`FsObjectStore::compact_packs`] writes the pack again without them. Every
 //! change is made in an order a crash cannot hurt: the new file is complete
 //! and synced before it gets its name, a pack gets its name before its index
-//! does, and whatever a new file replaces is deleted only once the new one is
-//! durable. A reader finds packs by their indexes, so a crash at any point
-//! leaves an object in two places or leaves a file nothing looks at — never
-//! an object in none.
+//! does, and whatever a new file replaces is deleted only once the new one
+//! and its name are durable — whatever the store's own durability, because
+//! what is deleted may have been durable itself. A crash at any point leaves
+//! an object in two places, never in none.
 //!
 //! A pack has an age, and it matters: a collection keeps anything written
 //! recently, and an object that is only in a pack has no timestamp but its
@@ -44,30 +44,50 @@
 //!
 //! The index is a convenience and is treated as one. It carries its own
 //! checksum and the checksum of the pack it was built for, and one that fails
-//! either is ignored and reported, not believed. What it says about an object
-//! is checked the same way a loose file is: the bytes are hashed and compared
-//! with the id before anyone gets them.
+//! either — or is not there at all — is set aside. Nothing is lost by that: a
+//! pack says of itself everything its index says, so the index is worked out
+//! again from the pack, in memory for the handle that found it missing and
+//! back on disk at the next repack or compaction. A pack file is therefore
+//! never a leftover to be cleared, with an index or without. What either
+//! index says about an object is checked the same way a loose file is: the
+//! bytes are hashed and compared with the id before anyone gets them.
 //!
-//! One caveat belongs here rather than in a footnote. A repack, a compaction
-//! and a removal each assume nobody else is rearranging the same store. Within
-//! one [`FsObjectStore`] that is enforced; between two processes it is the
-//! business of whatever already keeps two writers off the same references. A
-//! second handle that only reads and writes objects needs no such care: it
-//! notices the packs directory changed and reads it again.
+//! A pack that cannot be read at all — it will not open, it fails its own
+//! checksum and has no index to open it by, its tombstones cannot be read —
+//! is a different matter, and the one place a store has to refuse to answer.
+//! It may hold anything. So while there is one, an object the store does not
+//! find is [`ObjectError::UnreadablePack`] and not an absence, and nothing is
+//! deleted: not by a collection, which would take everything a commit in
+//! that pack was keeping alive, nor by a repack, a compaction, an unpack or a
+//! removal. The pack is tried again at the next lookup, so a cause that
+//! passes — too many open files, a permission — passes for the store too.
+//!
+//! Packing is always asked for. Nothing in this crate packs a store on its
+//! own, and [`FsObjectStore::unpack`] turns a packed store back into loose
+//! objects, for the one case that needs it: a build from before packs reads
+//! only loose objects, and must never be pointed at a store that has any.
+//!
+//! One caveat belongs here rather than in a footnote. A repack, a compaction,
+//! a collection and a removal each assume nobody else is rearranging the same
+//! store. Within one [`FsObjectStore`] that is enforced; between two
+//! processes it is the business of whatever already keeps two writers off the
+//! same references. A second handle that only reads and writes objects needs
+//! no such care: it notices the packs directory changed and reads it again.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::envelope::{DecodeLimits, ObjectEnvelope};
 use crate::error::{ObjectError, Result};
 use crate::id::{HashAlgorithm, ObjectId, ObjectKind};
 use crate::store::{
-    io_err, sync_directory, writer_suffix, Durability, FsObjectStore, StoredObject, Taken,
+    io_err, sync_directory, sync_directory_strictly, sync_file, writer_suffix, Durability,
+    FsObjectStore, StoredObject, Taken, UnreadPacks, STORE_FORMAT_V1,
 };
 use crate::walk::ObjectNode;
 
@@ -106,6 +126,9 @@ const UNSETTLED_COARSE: Duration = Duration::from_secs(3);
 const UNSETTLED_FINE: Duration = Duration::from_millis(100);
 /// How many times a scan starts over because the directory changed under it.
 const SCAN_ATTEMPTS: usize = 4;
+/// How long a pack that was read from end to end and found damaged is taken
+/// to be damaged still, before it is read from end to end again.
+const REVERIFY_AFTER: Duration = Duration::from_secs(5);
 
 /// Where one object is inside a pack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +242,180 @@ enum Unusable {
     /// Retired between being listed and being opened. Not worth a report.
     Gone,
     Because(String),
+    /// As `Because`, and it took reading the whole pack to find out.
+    Damaged(String),
+}
+
+/// An index, as the bytes of its file: where each of `entries` is in the pack
+/// that ends in `checksum`. The entries are in id order.
+fn encode_index(checksum: &[u8; CHECKSUM_LEN], entries: &[Entry]) -> Vec<u8> {
+    let mut index =
+        Vec::with_capacity(INDEX_HEADER_LEN + entries.len() * INDEX_ENTRY_LEN + CHECKSUM_LEN);
+    index.extend_from_slice(PACK_INDEX_MAGIC);
+    index.extend_from_slice(&PACK_FORMAT_V1.to_le_bytes());
+    index.extend_from_slice(checksum);
+    index.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    for entry in entries {
+        index.extend_from_slice(&id_bytes(&entry.id));
+        index.extend_from_slice(&entry.tag.to_le_bytes());
+        index.extend_from_slice(&entry.offset.to_le_bytes());
+        index.extend_from_slice(&entry.len.to_le_bytes());
+    }
+    let trailer = checksum_of(&index);
+    index.extend_from_slice(&trailer);
+    index
+}
+
+/// The `i`th entry of an index whose length has been checked.
+fn entry_at(index: &[u8], i: usize) -> Option<Entry> {
+    let at = INDEX_HEADER_LEN + i * INDEX_ENTRY_LEN;
+    let raw = &index[at..at + INDEX_ENTRY_LEN];
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&raw[1..ID_LEN]);
+    let mut word = [0u8; 8];
+    word.copy_from_slice(&raw[ID_LEN + 4..ID_LEN + 12]);
+    let offset = u64::from_le_bytes(word);
+    word.copy_from_slice(&raw[ID_LEN + 12..]);
+    let len = u64::from_le_bytes(word);
+    Some(Entry {
+        id: ObjectId::new(HashAlgorithm::from_code(raw[0])?, digest),
+        tag: u32::from_le_bytes([
+            raw[ID_LEN],
+            raw[ID_LEN + 1],
+            raw[ID_LEN + 2],
+            raw[ID_LEN + 3],
+        ]),
+        offset,
+        len,
+    })
+}
+
+/// Is this the index of the pack that is `pack_len` bytes long and ends in
+/// `pack_checksum`? Returns how many entries it holds, or what is wrong.
+///
+/// The checksums say the index is the one that was written for this pack.
+/// The rest says the one that was written makes sense, so that no read has
+/// to ask.
+fn check_index(
+    index: &[u8],
+    pack_checksum: &[u8; CHECKSUM_LEN],
+    pack_len: u64,
+) -> std::result::Result<usize, String> {
+    if index.len() < INDEX_HEADER_LEN + CHECKSUM_LEN {
+        return Err("its index is cut short".to_string());
+    }
+    if &index[..8] != PACK_INDEX_MAGIC {
+        return Err("its index has a bad file header".to_string());
+    }
+    let version = u16::from_le_bytes([index[8], index[9]]);
+    if version != PACK_FORMAT_V1 {
+        return Err(format!(
+            "its index is format version {version}, which this build does not read"
+        ));
+    }
+    let body = index.len() - CHECKSUM_LEN;
+    if checksum_of(&index[..body])[..] != index[body..] {
+        return Err("its index fails its checksum".to_string());
+    }
+    if index[10..10 + CHECKSUM_LEN] != pack_checksum[..] {
+        return Err("its index was not built for its pack file".to_string());
+    }
+    let mut count = [0u8; 8];
+    count.copy_from_slice(&index[10 + CHECKSUM_LEN..INDEX_HEADER_LEN]);
+    let count = u64::from_le_bytes(count);
+    if count.checked_mul(INDEX_ENTRY_LEN as u64) != Some((body - INDEX_HEADER_LEN) as u64) {
+        return Err("its index does not hold the entries it declares".to_string());
+    }
+    let count = count as usize;
+    let end = pack_len - CHECKSUM_LEN as u64;
+    let mut previous: Option<ObjectId> = None;
+    for i in 0..count {
+        let Some(entry) = entry_at(index, i) else {
+            return Err("its index names an unknown hash algorithm".to_string());
+        };
+        if previous.is_some_and(|previous| previous >= entry.id) {
+            return Err("its index is not in id order".to_string());
+        }
+        let fits = entry.offset >= PACK_HEADER_LEN + RECORD_HEADER_LEN
+            && entry
+                .offset
+                .checked_add(entry.len)
+                .is_some_and(|stop| stop <= end);
+        if !fits {
+            return Err("its index points outside its pack file".to_string());
+        }
+        previous = Some(entry.id);
+    }
+    Ok(count)
+}
+
+/// Work out a pack's index from the pack alone.
+///
+/// A pack describes itself: every record says what class of object follows
+/// and how long it is, the object's id is the hash of those bytes, and the
+/// trailer is the hash of everything before it. So an index is never the only
+/// copy of anything. This reads the whole pack, which is why it is kept for
+/// the pack whose index is missing or cannot be believed — and why, unlike an
+/// index, what it returns needs no checksum to be trusted: each entry's id
+/// was computed from the bytes the entry points at.
+///
+/// The trailer has to match all the same. A pack that fails it may still
+/// hold sound objects, but nobody can say which ones it has lost.
+fn rebuild_index(
+    file: &fs::File,
+    file_len: u64,
+    checksum: &[u8; CHECKSUM_LEN],
+) -> std::result::Result<Vec<u8>, String> {
+    let unreadable = |e: std::io::Error| format!("its pack file cannot be read: {e}");
+    let end = file_len - CHECKSUM_LEN as u64;
+    // Nothing else moves this handle's cursor: every other read of a pack
+    // names its own offset.
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    reader.seek(SeekFrom::Start(0)).map_err(unreadable)?;
+    let mut hasher = cavs_hash::Hasher::new();
+    let mut header = [0u8; PACK_HEADER_LEN as usize];
+    reader.read_exact(&mut header).map_err(unreadable)?;
+    hasher.update(&header);
+    let mut at = PACK_HEADER_LEN;
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut bytes = Vec::new();
+    while at < end {
+        let mut record = [0u8; RECORD_HEADER_LEN as usize];
+        if end - at < RECORD_HEADER_LEN {
+            return Err("its pack file ends in the middle of a record".to_string());
+        }
+        reader.read_exact(&mut record).map_err(unreadable)?;
+        let tag = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&record[4..]);
+        let len = u64::from_le_bytes(word);
+        at += RECORD_HEADER_LEN;
+        if len > end - at {
+            return Err("its pack file ends in the middle of a record".to_string());
+        }
+        let Some(kind) = ObjectKind::from_tag(tag) else {
+            return Err(format!(
+                "its pack file holds an object of unknown kind {tag:#x}"
+            ));
+        };
+        bytes.resize(len as usize, 0);
+        reader.read_exact(&mut bytes).map_err(unreadable)?;
+        hasher.update(&record);
+        hasher.update(&bytes);
+        entries.push(Entry {
+            id: ObjectId::compute(kind, &bytes),
+            tag,
+            offset: at,
+            len,
+        });
+        at += len;
+    }
+    if hasher.finalize() != *checksum {
+        return Err("its pack file fails its checksum".to_string());
+    }
+    entries.sort_unstable_by_key(|entry| entry.id);
+    entries.dedup_by_key(|entry| entry.id);
+    Ok(encode_index(checksum, &entries))
 }
 
 /// How much of a pack is still wanted.
@@ -242,10 +439,13 @@ pub(crate) struct Pack {
     /// to.
     checksum: [u8; CHECKSUM_LEN],
     file_len: u64,
-    /// The index file as read, entries in id order between its header and
-    /// its trailer.
+    /// The index, entries in id order between its header and its trailer:
+    /// the index file as read, or what that file ought to hold.
     index: Vec<u8>,
     count: usize,
+    /// Why the index file was not used and the index was worked out from the
+    /// pack instead. `None` when the file is there and sound.
+    index_problem: Option<String>,
     /// What was removed from this pack. The one part of a pack that changes.
     tombstones: RwLock<Tombstones>,
 }
@@ -260,47 +460,18 @@ impl Pack {
         )
     }
 
-    /// Open a pack by its index, believing neither until they agree.
+    /// Open a pack, believing its index only if the two agree. An index that
+    /// is missing or cannot be believed is worked out again from the pack.
     fn open(dir: &Path, name: &str) -> std::result::Result<Pack, Unusable> {
         let because = |why: &str| Unusable::Because(why.to_string());
         let (pack_path, index_path, tombstone_path) = Pack::paths(dir, name);
-
-        let index = match fs::read(&index_path) {
-            Ok(index) => index,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Unusable::Gone),
-            Err(e) => return Err(Unusable::Because(format!("its index cannot be read: {e}"))),
-        };
-        if index.len() < INDEX_HEADER_LEN + CHECKSUM_LEN {
-            return Err(because("its index is cut short"));
-        }
-        if &index[..8] != PACK_INDEX_MAGIC {
-            return Err(because("its index has a bad file header"));
-        }
-        let version = u16::from_le_bytes([index[8], index[9]]);
-        if version != PACK_FORMAT_V1 {
-            return Err(Unusable::Because(format!(
-                "its index is format version {version}, which this build does not read"
-            )));
-        }
-        let body = index.len() - CHECKSUM_LEN;
-        if checksum_of(&index[..body])[..] != index[body..] {
-            return Err(because("its index fails its checksum"));
-        }
-        let mut checksum = [0u8; CHECKSUM_LEN];
-        checksum.copy_from_slice(&index[10..10 + CHECKSUM_LEN]);
-        let mut count = [0u8; 8];
-        count.copy_from_slice(&index[10 + CHECKSUM_LEN..INDEX_HEADER_LEN]);
-        let count = u64::from_le_bytes(count);
-        if count.checked_mul(INDEX_ENTRY_LEN as u64) != Some((body - INDEX_HEADER_LEN) as u64) {
-            return Err(because("its index does not hold the entries it declares"));
-        }
 
         let file = match fs::File::open(&pack_path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // An index goes before its pack when a pack is retired, so
-                // an index that has itself just gone was a pack on its way
-                // out. One that is still there has lost its pack.
+                // with neither left this was a pack on its way out. An index
+                // that is still there has lost its pack.
                 return Err(if index_path.exists() {
                     because("its pack file is missing")
                 } else {
@@ -317,9 +488,9 @@ impl Pack {
             return Err(because("its pack file is cut short"));
         }
         let mut header = [0u8; PACK_HEADER_LEN as usize];
-        let mut trailer = [0u8; CHECKSUM_LEN];
+        let mut checksum = [0u8; CHECKSUM_LEN];
         read_exact_at(&file, &mut header, 0)
-            .and_then(|()| read_exact_at(&file, &mut trailer, file_len - CHECKSUM_LEN as u64))
+            .and_then(|()| read_exact_at(&file, &mut checksum, file_len - CHECKSUM_LEN as u64))
             .map_err(|e| Unusable::Because(format!("it cannot be read: {e}")))?;
         if &header[..8] != PACK_MAGIC {
             return Err(because("its pack file has a bad file header"));
@@ -330,13 +501,27 @@ impl Pack {
                 "it is format version {version}, which this build does not read"
             )));
         }
-        if trailer != checksum {
-            return Err(because("its index was not built for its pack file"));
-        }
+
+        let on_disk = match fs::read(&index_path) {
+            Ok(index) => check_index(&index, &checksum, file_len).map(|count| (index, count)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err("its index is missing".to_string())
+            }
+            Err(e) => Err(format!("its index cannot be read: {e}")),
+        };
+        let (index, count, index_problem) = match on_disk {
+            Ok((index, count)) => (index, count, None),
+            Err(problem) => {
+                let index = rebuild_index(&file, file_len, &checksum)
+                    .map_err(|why| Unusable::Damaged(format!("{problem}, and {why}")))?;
+                let count = (index.len() - INDEX_HEADER_LEN - CHECKSUM_LEN) / INDEX_ENTRY_LEN;
+                (index, count, Some(problem))
+            }
+        };
 
         let tombstones = read_tombstones(&tombstone_path, &checksum)
             .map_err(|e| Unusable::Because(format!("its tombstones cannot be read: {e}")))?;
-        let pack = Pack {
+        Ok(Pack {
             name: name.to_string(),
             pack_path,
             index_path,
@@ -345,55 +530,14 @@ impl Pack {
             checksum,
             file_len,
             index,
-            count: count as usize,
+            count,
+            index_problem,
             tombstones: RwLock::new(tombstones),
-        };
-
-        // The checksum says the index is the one that was written. This says
-        // the one that was written makes sense, so that no read has to ask.
-        let end = file_len - CHECKSUM_LEN as u64;
-        let mut previous: Option<ObjectId> = None;
-        for i in 0..pack.count {
-            let Some(entry) = pack.entry(i) else {
-                return Err(because("its index names an unknown hash algorithm"));
-            };
-            if previous.is_some_and(|previous| previous >= entry.id) {
-                return Err(because("its index is not in id order"));
-            }
-            let fits = entry.offset >= PACK_HEADER_LEN + RECORD_HEADER_LEN
-                && entry
-                    .offset
-                    .checked_add(entry.len)
-                    .is_some_and(|stop| stop <= end);
-            if !fits {
-                return Err(because("its index points outside its pack file"));
-            }
-            previous = Some(entry.id);
-        }
-        Ok(pack)
+        })
     }
 
     fn entry(&self, i: usize) -> Option<Entry> {
-        let at = INDEX_HEADER_LEN + i * INDEX_ENTRY_LEN;
-        let raw = &self.index[at..at + INDEX_ENTRY_LEN];
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(&raw[1..ID_LEN]);
-        let mut word = [0u8; 8];
-        word.copy_from_slice(&raw[ID_LEN + 4..ID_LEN + 12]);
-        let offset = u64::from_le_bytes(word);
-        word.copy_from_slice(&raw[ID_LEN + 12..]);
-        let len = u64::from_le_bytes(word);
-        Some(Entry {
-            id: ObjectId::new(HashAlgorithm::from_code(raw[0])?, digest),
-            tag: u32::from_le_bytes([
-                raw[ID_LEN],
-                raw[ID_LEN + 1],
-                raw[ID_LEN + 2],
-                raw[ID_LEN + 3],
-            ]),
-            offset,
-            len,
-        })
+        entry_at(&self.index, i)
     }
 
     /// Every entry, in id order. `open` has already read each one once, so
@@ -589,7 +733,29 @@ pub(crate) struct PackSet {
     scanned_at: SystemTime,
     /// Every pack file the directory held, indexes, packs and tombstones.
     listing: BTreeSet<String>,
-    ignored: Vec<(String, String)>,
+    ignored: Vec<Ignored>,
+}
+
+/// A pack that is in the directory and is not being read.
+#[derive(Clone)]
+struct Ignored {
+    name: String,
+    why: String,
+    /// When the whole pack was read to reach that verdict, if it was, and
+    /// what its files looked like then.
+    verified: Option<(Instant, FileStamps)>,
+}
+
+/// The size and timestamp of a pack file and of its index, as a cheap way to
+/// tell that neither has been replaced.
+type FileStamps = [Option<(u64, Option<SystemTime>)>; 2];
+
+fn file_stamps(directory: &Path, name: &str) -> FileStamps {
+    let (pack, index, _) = Pack::paths(directory, name);
+    [pack, index].map(|path| {
+        let metadata = fs::metadata(path).ok()?;
+        Some((metadata.len(), metadata.modified().ok()))
+    })
 }
 
 impl PackSet {
@@ -608,8 +774,25 @@ impl PackSet {
 
     /// Packs that are in the directory and are not being read, by file name,
     /// with the reason.
-    pub(crate) fn ignored(&self) -> &[(String, String)] {
-        &self.ignored
+    pub(crate) fn ignored(&self) -> Vec<(String, String)> {
+        self.ignored
+            .iter()
+            .map(|ignored| (format!("pack-{}.pack", ignored.name), ignored.why.clone()))
+            .collect()
+    }
+
+    /// The error for a question this view cannot answer: a pack it is not
+    /// reading may hold what was asked for.
+    fn unreadable(&self) -> Option<ObjectError> {
+        let first = self.ignored.first()?;
+        let others = match self.ignored.len() - 1 {
+            0 => String::new(),
+            more => format!(" ({more} more of the store's packs cannot be read either)"),
+        };
+        Some(ObjectError::UnreadablePack {
+            pack: format!("pack-{}.pack", first.name),
+            reason: format!("{}{others}", first.why),
+        })
     }
 
     /// Was this scan made too soon after the directory last changed for the
@@ -737,8 +920,9 @@ impl RepackOptions {
 /// Why a repack left a loose object where it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepackSkip {
-    /// The loose file does not read back as the object it is named for. It
-    /// was not packed: a pack must never give damage a fresh checksum.
+    /// The loose file does not read back as the object it is named for, and
+    /// no pack holds a sound copy. It was not packed: a pack must never give
+    /// damage a fresh checksum.
     Damaged(String),
     /// The object is already in a pack, but that copy does not verify, so
     /// the loose one is the only sound copy and stays.
@@ -778,12 +962,19 @@ pub struct RepackReport {
     /// How many of those were deleted without being packed, because a pack
     /// at least as young already held the object.
     pub duplicates_removed: u64,
+    /// How many were deleted because they did not read back and a pack held
+    /// the object, sound: what a second write of a packed object leaves when
+    /// the power goes before it is flushed.
+    pub damaged_removed: u64,
     /// Loose objects younger than `min_age`, left alone.
     pub too_young: u64,
     /// Loose objects that were not removed, and why.
     pub skipped: Vec<(ObjectId, RepackSkip)>,
     /// Files left by a crashed writer that were deleted.
     pub leftovers_removed: u64,
+    /// Packs whose index file was missing or damaged and was written again
+    /// from the pack.
+    pub indexes_rebuilt: u64,
 }
 
 /// How to run a compaction.
@@ -874,6 +1065,41 @@ pub struct CompactReport {
     pub damaged: Vec<(ObjectId, String)>,
     /// Files left by a crashed writer that were deleted.
     pub leftovers_removed: u64,
+    /// Packs whose index file was missing or damaged and was written again
+    /// from the pack.
+    pub indexes_rebuilt: u64,
+}
+
+/// How to run an unpack.
+#[derive(Debug, Clone, Default)]
+pub struct UnpackOptions {
+    /// Report what would happen and change nothing.
+    pub dry_run: bool,
+}
+
+impl UnpackOptions {
+    pub fn dry_run() -> Self {
+        UnpackOptions { dry_run: true }
+    }
+}
+
+/// What an unpack did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnpackReport {
+    pub dry_run: bool,
+    /// Objects written out as loose files.
+    pub objects_unpacked: u64,
+    /// Their canonical bytes.
+    pub bytes_unpacked: u64,
+    /// Packed objects that had a sound loose copy already.
+    pub objects_already_loose: u64,
+    /// Packs deleted.
+    pub packs_removed: u64,
+    /// Objects that do not read back from any pack. A pack holding one is
+    /// left exactly as it is.
+    pub damaged: Vec<(ObjectId, String)>,
+    /// The store's format afterwards: 1 once no pack is left.
+    pub format: u16,
 }
 
 /// What a store's objects are kept in.
@@ -890,8 +1116,14 @@ pub struct PackStats {
     /// What those take up, record headers included.
     pub tombstoned_bytes: u64,
     /// Packs in the directory that are not being read, by file name, with
-    /// the reason.
+    /// the reason. While there are any, an object the store does not find is
+    /// an error and not an absence, and nothing can be deleted.
     pub ignored_packs: Vec<(String, String)>,
+    /// Packs that are being read from an index worked out from the pack,
+    /// because the index file is missing or damaged, with what is wrong with
+    /// it. Nothing is lost; the next repack or compaction writes the file
+    /// again.
+    pub packs_without_index: Vec<(String, String)>,
 }
 
 /// A file that is deleted unless it was given its real name first.
@@ -974,8 +1206,10 @@ impl PackWriter {
     }
 
     /// Finish the pack and write its index, both still under temporary
-    /// names, both on the platter if `sync` asks.
-    fn seal(mut self, sync: bool) -> Result<SealedPack> {
+    /// names, both on the platter. Always: whoever asked for this pack is
+    /// going to delete what it replaces, and a store that does not sync its
+    /// objects has not thereby agreed to lose the ones it already had.
+    fn seal(mut self) -> Result<SealedPack> {
         let checksum = self.hasher.finalize();
         self.out
             .write_all(&checksum)
@@ -984,9 +1218,7 @@ impl PackWriter {
             .out
             .into_inner()
             .map_err(|e| io_err("write pack")(e.into_error()))?;
-        if sync {
-            file.sync_all().map_err(io_err("sync pack"))?;
-        }
+        sync_file(&file, "sync pack")?;
         drop(file);
 
         // The name is the hash of the whole file, trailer included, and the
@@ -995,28 +1227,7 @@ impl PackWriter {
         let name = cavs_hash::to_hex(&self.hasher.finalize())[..32].to_string();
 
         self.entries.sort_unstable_by_key(|entry| entry.id);
-        let mut index =
-            Vec::with_capacity(INDEX_HEADER_LEN + self.entries.len() * INDEX_ENTRY_LEN + 32);
-        index.extend_from_slice(PACK_INDEX_MAGIC);
-        index.extend_from_slice(&PACK_FORMAT_V1.to_le_bytes());
-        index.extend_from_slice(&checksum);
-        index.extend_from_slice(&(self.entries.len() as u64).to_le_bytes());
-        for entry in &self.entries {
-            index.extend_from_slice(&id_bytes(&entry.id));
-            index.extend_from_slice(&entry.tag.to_le_bytes());
-            index.extend_from_slice(&entry.offset.to_le_bytes());
-            index.extend_from_slice(&entry.len.to_le_bytes());
-        }
-        let trailer = checksum_of(&index);
-        index.extend_from_slice(&trailer);
-        {
-            let mut file =
-                fs::File::create(&self.index.0).map_err(io_err("create temporary pack index"))?;
-            file.write_all(&index).map_err(io_err("write pack index"))?;
-            if sync {
-                file.sync_all().map_err(io_err("sync pack index"))?;
-            }
-        }
+        write_index(&self.index.0, &encode_index(&checksum, &self.entries))?;
         Ok(SealedPack {
             name,
             pack: self.pack,
@@ -1024,6 +1235,13 @@ impl PackWriter {
             youngest: self.youngest,
         })
     }
+}
+
+/// Write an index under a temporary name, and force it down.
+fn write_index(temporary: &Path, index: &[u8]) -> Result<()> {
+    let mut file = fs::File::create(temporary).map_err(io_err("create temporary pack index"))?;
+    file.write_all(index).map_err(io_err("write pack index"))?;
+    sync_file(&file, "sync pack index")
 }
 
 /// Give a finished file its real name.
@@ -1140,7 +1358,12 @@ impl FsObjectStore {
     fn packs_after_miss(&self, seen: &Arc<PackSet>) -> Result<Option<Arc<PackSet>>> {
         let asked = self.scan_clock.fetch_add(1, Ordering::SeqCst) + 1;
         let directory = self.packs_directory();
-        let unchanged = directory_mtime(&directory)? == seen.directory_mtime
+        // A pack that could not be read is tried again every time it might
+        // have held the answer: the reason may have been a passing one — too
+        // many open files, a permission since restored — and "not found"
+        // would be a lie for as long as it was believed.
+        let unchanged = seen.ignored.is_empty()
+            && directory_mtime(&directory)? == seen.directory_mtime
             // Too soon after a change for the timestamp to rule out another:
             // the names in the directory are compared instead. A pack that
             // came or went, or tombstones that were cleared, show there.
@@ -1199,22 +1422,49 @@ impl FsObjectStore {
             {
                 continue;
             }
-            let names: Vec<String> = view
+            // A pack is looked for by its pack file as much as by its index:
+            // one that has lost its index is still a pack, and still holds
+            // what it held.
+            let names: BTreeSet<String> = view
                 .listing
                 .iter()
-                .filter_map(|file_name| pack_name(file_name, ".idx"))
+                .filter_map(|file_name| {
+                    pack_name(file_name, ".idx").or_else(|| pack_name(file_name, ".pack"))
+                })
                 .map(str::to_string)
                 .collect();
             let mut vanished = false;
             for name in names {
+                let fresh = republished.contains(&name);
                 let kept = previous
                     .packs
                     .iter()
                     .find(|pack| pack.name == name)
-                    .filter(|_| !republished.contains(&name));
+                    .filter(|_| !fresh);
                 if let Some(pack) = kept {
-                    pack.reload_tombstones()?;
-                    view.packs.push(pack.clone());
+                    match pack.reload_tombstones() {
+                        Ok(()) => view.packs.push(pack.clone()),
+                        Err(e) => view.ignored.push(Ignored {
+                            name,
+                            why: format!("its tombstones cannot be read: {e}"),
+                            verified: None,
+                        }),
+                    }
+                    continue;
+                }
+                // Found damaged a moment ago by reading all of it, and
+                // neither file has been touched since: not worth reading all
+                // of it again for every object it does not have.
+                let stamps = file_stamps(&directory, &name);
+                let settled = previous.ignored.iter().find(|ignored| {
+                    ignored.name == name
+                        && !fresh
+                        && ignored.verified.as_ref().is_some_and(|(at, seen)| {
+                            at.elapsed() < REVERIFY_AFTER && *seen == stamps
+                        })
+                });
+                if let Some(ignored) = settled {
+                    view.ignored.push(ignored.clone());
                     continue;
                 }
                 match Pack::open(&directory, &name) {
@@ -1222,9 +1472,16 @@ impl FsObjectStore {
                     // Retired since it was listed, so whatever replaced it
                     // may have arrived since then too.
                     Err(Unusable::Gone) => vanished = true,
-                    Err(Unusable::Because(why)) => {
-                        view.ignored.push((format!("pack-{name}.idx"), why))
-                    }
+                    Err(Unusable::Because(why)) => view.ignored.push(Ignored {
+                        name,
+                        why,
+                        verified: None,
+                    }),
+                    Err(Unusable::Damaged(why)) => view.ignored.push(Ignored {
+                        name,
+                        why,
+                        verified: Some((Instant::now(), stamps)),
+                    }),
                 }
             }
             // After the last attempt the view is used as it is, and the
@@ -1240,16 +1497,89 @@ impl FsObjectStore {
 
     /// Ask the packs a question, and ask once more against a fresh view if
     /// the answer was no and the directory has changed.
+    ///
+    /// "No" is only an answer when every pack in the directory was asked.
+    /// While one of them cannot be read the object may be in it, and saying
+    /// it is not in the store would send a caller off to act on that — a
+    /// collection, to delete everything the missing object referred to.
     fn in_packs<T>(&self, look: impl Fn(&PackSet) -> Result<Option<T>>) -> Result<Option<T>> {
         let packs = self.packs_cached()?;
         let first = look(&packs);
         if let Ok(Some(found)) = first {
             return Ok(Some(found));
         }
-        match self.packs_after_miss(&packs)? {
-            Some(fresh) => look(&fresh),
-            None => first,
+        let (packs, answer) = match self.packs_after_miss(&packs)? {
+            Some(fresh) => {
+                let again = look(&fresh);
+                (fresh, again)
+            }
+            None => (packs, first),
+        };
+        match (answer, packs.unreadable()) {
+            (Ok(None), Some(unreadable)) => Err(unreadable),
+            (answer, _) => answer,
         }
+    }
+
+    /// The packs as they are, for a caller about to delete something — or an
+    /// error if any of them cannot be read.
+    ///
+    /// Deleting is safe only against everything the store holds. A pack that
+    /// cannot be read may hold the one reference that keeps an object alive,
+    /// or the only sound copy of one about to be dropped as a duplicate.
+    pub(crate) fn sound_packs(&self) -> Result<Arc<PackSet>> {
+        let packs = self.packs_now()?;
+        match packs.unreadable() {
+            Some(unreadable) => Err(unreadable),
+            None => Ok(packs),
+        }
+    }
+
+    /// As [`FsObjectStore::sound_packs`], reading the directory whatever its
+    /// timestamp says. For the start of a repack, a compaction or a
+    /// collection.
+    pub(crate) fn sound_packs_read_afresh(&self) -> Result<Arc<PackSet>> {
+        let packs = {
+            let scanning = self.scan_lock();
+            self.scan_packs(&scanning, &[])?
+        };
+        match packs.unreadable() {
+            Some(unreadable) => Err(unreadable),
+            None => Ok(packs),
+        }
+    }
+
+    /// Write the index file of every pack that is being read without one.
+    /// Returns how many were written.
+    ///
+    /// A pack whose index is missing or damaged is read all the same, from
+    /// an index worked out by reading the whole pack — once for every handle
+    /// that opens the store. This puts the file back so the next one does
+    /// not have to.
+    fn write_missing_indexes(&self, packs: &PackSet) -> Result<u64> {
+        let missing: Vec<&Arc<Pack>> = packs
+            .packs
+            .iter()
+            .filter(|pack| pack.index_problem.is_some())
+            .collect();
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let scanning = self.scan_lock();
+        let mut names = Vec::with_capacity(missing.len());
+        for pack in missing {
+            let temporary = Temporary(
+                self.root
+                    .join("tmp")
+                    .join(format!("pack-{}.idx", writer_suffix())),
+            );
+            write_index(&temporary.0, &pack.index)?;
+            place(&temporary.0, &pack.index_path, "publish pack index")?;
+            names.push(pack.name.clone());
+        }
+        sync_directory_strictly(&self.packs_directory())?;
+        self.scan_packs(&scanning, &names)?;
+        Ok(names.len() as u64)
     }
 
     pub(crate) fn has_packed(&self, id: &ObjectId) -> Result<bool> {
@@ -1266,15 +1596,24 @@ impl FsObjectStore {
         self.in_packs(|packs| packs.node(id, self.limits))
     }
 
+    /// What the packs this handle has already read say about an object,
+    /// without looking for new ones.
+    pub(crate) fn packed_node_if_known(&self, id: &ObjectId) -> Option<ObjectNode> {
+        self.packs_cached().ok()?.node(id, self.limits).ok()?
+    }
+
     pub(crate) fn packed_written_at(&self, id: &ObjectId) -> Result<Option<SystemTime>> {
         Ok(self
             .in_packs(|packs| Ok(packs.written_at(id)))?
             .unwrap_or(None))
     }
 
-    /// Add every object readable from a pack to `out`.
-    pub(crate) fn packed_ids(&self, out: &mut BTreeSet<ObjectId>) -> Result<()> {
-        for pack in &self.packs_for_listing()?.packs {
+    /// Add every object readable from a pack to `out`. Returns the packs
+    /// that were not read, by file name, with the reason: the list is only
+    /// the whole store when there are none.
+    pub(crate) fn packed_ids(&self, out: &mut BTreeSet<ObjectId>) -> Result<UnreadPacks> {
+        let packs = self.packs_for_listing()?;
+        for pack in &packs.packs {
             let tombstones = pack.tombstones.read().unwrap_or_else(|e| e.into_inner());
             out.extend(
                 pack.entries()
@@ -1282,14 +1621,14 @@ impl FsObjectStore {
                     .filter(|id| !tombstones.ids.contains(id)),
             );
         }
-        Ok(())
+        Ok(packs.ignored())
     }
 
     /// Bury `id` in every pack that holds it. Returns whether any did. The
     /// caller holds the maintenance guard.
     pub(crate) fn tombstone_packed(&self, id: &ObjectId) -> Result<bool> {
         let mut buried = false;
-        for pack in &self.packs_now()?.packs {
+        for pack in &self.sound_packs()?.packs {
             buried |= self.bury(pack, id)?;
         }
         Ok(buried)
@@ -1340,7 +1679,15 @@ impl FsObjectStore {
         let packs = self.packs_for_listing()?;
         let mut stats = PackStats {
             packs: packs.packs.len() as u64,
-            ignored_packs: packs.ignored.clone(),
+            ignored_packs: packs.ignored(),
+            packs_without_index: packs
+                .packs
+                .iter()
+                .filter_map(|pack| {
+                    let problem = pack.index_problem.clone()?;
+                    Some((format!("pack-{}.pack", pack.name), problem))
+                })
+                .collect(),
             ..Default::default()
         };
         for pack in &packs.packs {
@@ -1361,8 +1708,10 @@ impl FsObjectStore {
     ///
     /// Each loose object is read and checked against its id, written into a
     /// pack, and deleted only once that pack and its index are durable and
-    /// have their names. One that does not verify is left where it is and
-    /// reported.
+    /// have their names — synced, whatever the store's durability. One that
+    /// does not verify is left where it is and reported, unless a pack holds
+    /// a sound copy of the object, in which case the file is only in that
+    /// copy's way and is deleted.
     ///
     /// A loose object that is already in a pack is simply deleted when the
     /// pack is at least as young as the file — a repack that crashed before
@@ -1374,13 +1723,19 @@ impl FsObjectStore {
     /// Objects may be stored while this runs. One stored again after it was
     /// listed keeps its loose file, because that file's timestamp is what
     /// tells a collection the object is in use.
+    ///
+    /// Refused with [`ObjectError::UnreadablePack`] while the store has a
+    /// pack it cannot read. A pack that is only missing its index is read
+    /// all the same, and is given its index back here.
     pub fn repack(&self, options: &RepackOptions) -> Result<RepackReport> {
         let _maintenance = self.maintenance();
         let mut report = RepackReport {
             dry_run: options.dry_run,
             ..Default::default()
         };
+        let packs = self.sound_packs_read_afresh()?;
         if !options.dry_run {
+            report.indexes_rebuilt = self.write_missing_indexes(&packs)?;
             report.leftovers_removed = self.remove_leftovers(options.leftover_grace)?;
         }
 
@@ -1407,11 +1762,7 @@ impl FsObjectStore {
         if candidates.is_empty() {
             return Ok(report);
         }
-
-        let packs = {
-            let scanning = self.scan_lock();
-            self.scan_packs(&scanning, &[])?
-        };
+        let packs = self.current_packs();
 
         // Split what a pack already answers for from what has to be packed.
         // A loose file is only ever given up for a packed copy that reads
@@ -1435,16 +1786,26 @@ impl FsObjectStore {
         }
         let duplicates = removable.len();
         let mut superseded: Vec<ObjectId> = Vec::new();
+        // Loose files that do not read back, in front of a packed copy that
+        // does.
+        let mut damaged: Vec<(ObjectId, SystemTime)> = Vec::new();
 
         let temporary_directory = self.root.join("tmp");
         let mut writer: Option<PackWriter> = None;
         let mut pending_bytes = 0u64;
         let mut sealed: Vec<SealedPack> = Vec::new();
         for (id, written, packed_before) in to_pack {
-            let (kind, bytes) = match self.read_loose(&id) {
+            let StoredObject { kind, bytes, .. } = match self.get_loose(&id) {
                 Ok(Some(object)) => object,
                 // Removed since it was listed.
                 Ok(None) => continue,
+                // A write that was cut short, in front of the copy it was
+                // refreshing: the pack still answers for the object, and the
+                // file is only in its way.
+                Err(_) if packed_before && matches!(packs.read(&id), Ok(Some(_))) => {
+                    damaged.push((id, written));
+                    continue;
+                }
                 Err(e) => {
                     report
                         .skipped
@@ -1452,17 +1813,6 @@ impl FsObjectStore {
                     continue;
                 }
             };
-            let actual = ObjectId::compute(kind, &bytes);
-            if actual != id {
-                let mismatch = ObjectError::IdMismatch {
-                    expected: id.to_hex(),
-                    actual: actual.to_hex(),
-                };
-                report
-                    .skipped
-                    .push((id, RepackSkip::Damaged(mismatch.to_string())));
-                continue;
-            }
             report.objects_packed += 1;
             report.bytes_packed += bytes.len() as u64;
             if pending_bytes == 0 {
@@ -1485,17 +1835,18 @@ impl FsObjectStore {
             if pending_bytes >= options.max_pack_bytes {
                 pending_bytes = 0;
                 if let Some(full) = writer.take() {
-                    sealed.push(full.seal(self.syncs())?);
+                    sealed.push(full.seal()?);
                 }
             }
         }
         if let Some(last) = writer.take() {
-            sealed.push(last.seal(self.syncs())?);
+            sealed.push(last.seal()?);
         }
 
         if options.dry_run {
-            report.loose_removed = removable.len() as u64;
+            report.loose_removed = (removable.len() + damaged.len()) as u64;
             report.duplicates_removed = duplicates as u64;
+            report.damaged_removed = damaged.len() as u64;
             return Ok(report);
         }
 
@@ -1528,7 +1879,7 @@ impl FsObjectStore {
                     "object {id} was packed and is in no pack; its loose file was kept"
                 )));
             }
-            match self.take_loose(id, |written| written == Some(*listed))? {
+            match self.remove_loose_if(id, |written| written == Some(*listed))? {
                 Taken::Removed => {
                     report.loose_removed += 1;
                     if index < duplicates {
@@ -1537,6 +1888,17 @@ impl FsObjectStore {
                 }
                 Taken::Gone => {}
                 Taken::StoredAgain => report.skipped.push((*id, RepackSkip::StoredAgain)),
+            }
+        }
+        for (id, listed) in &damaged {
+            if !packs.holds(id) {
+                continue;
+            }
+            // Written again since it was listed, and whole this time: then
+            // it is an object stored again, and the next repack's to move.
+            if self.remove_loose_if(id, |written| written == Some(*listed))? == Taken::Removed {
+                report.loose_removed += 1;
+                report.damaged_removed += 1;
             }
         }
         Ok(report)
@@ -1554,9 +1916,7 @@ impl FsObjectStore {
         let directory = self.packs_directory();
         if !directory.exists() {
             fs::create_dir_all(&directory).map_err(io_err("create the packs directory"))?;
-            if self.syncs() {
-                sync_directory(&self.root);
-            }
+            sync_directory_strictly(&self.root)?;
         }
         let scanning = self.scan_lock();
         let mut names = Vec::with_capacity(sealed.len());
@@ -1592,9 +1952,10 @@ impl FsObjectStore {
             }
             names.push(pack.name.clone());
         }
-        if self.syncs() {
-            sync_directory(&directory);
-        }
+        // The names have to be durable before anything they replace is
+        // deleted, and a directory that would not sync has not promised
+        // that. The caller stops here, with its sources untouched.
+        sync_directory_strictly(&directory)?;
         let packs = self.scan_packs(&scanning, &names)?;
         // Whoever called is about to delete what these packs replace.
         for name in &names {
@@ -1602,8 +1963,8 @@ impl FsObjectStore {
                 let why = packs
                     .ignored
                     .iter()
-                    .find(|(file_name, _)| pack_name(file_name, ".idx") == Some(name))
-                    .map_or("it is not in the directory", |(_, why)| why.as_str());
+                    .find(|ignored| &ignored.name == name)
+                    .map_or("it is not in the directory", |ignored| ignored.why.as_str());
                 return Err(ObjectError::Corrupt(format!(
                     "pack {name} was written and does not read back: {why}"
                 )));
@@ -1616,20 +1977,22 @@ impl FsObjectStore {
     ///
     /// The replacement is published and made durable first, and only then is
     /// the old pack retired — index, then pack, then tombstones — so that at
-    /// every moment each object still wanted is in a pack with an index.
+    /// every moment each object still wanted is in a pack that is whole.
+    ///
+    /// Refused with [`ObjectError::UnreadablePack`] while the store has a
+    /// pack it cannot read.
     pub fn compact_packs(&self, options: &CompactOptions) -> Result<CompactReport> {
         let _maintenance = self.maintenance();
         let mut report = CompactReport {
             dry_run: options.dry_run,
             ..Default::default()
         };
+        let mut packs = self.sound_packs_read_afresh()?;
         if !options.dry_run {
+            report.indexes_rebuilt = self.write_missing_indexes(&packs)?;
             report.leftovers_removed = self.remove_leftovers(options.leftover_grace)?;
+            packs = self.current_packs();
         }
-        let packs = {
-            let scanning = self.scan_lock();
-            self.scan_packs(&scanning, &[])?
-        };
 
         let mut chosen: Vec<Arc<Pack>> = Vec::new();
         let mut small: Vec<Arc<Pack>> = Vec::new();
@@ -1741,7 +2104,7 @@ impl FsObjectStore {
             if pending_bytes >= options.max_pack_bytes {
                 pending_bytes = 0;
                 if let Some(full) = writer.take() {
-                    sealed.push(full.seal(self.syncs())?);
+                    sealed.push(full.seal()?);
                 }
             }
         }
@@ -1750,7 +2113,7 @@ impl FsObjectStore {
             return Ok(report);
         }
         if let Some(last) = writer.take() {
-            sealed.push(last.seal(self.syncs())?);
+            sealed.push(last.seal()?);
         }
 
         let published = self.publish_packs(&sealed)?;
@@ -1783,8 +2146,10 @@ impl FsObjectStore {
         let scanning = self.scan_lock();
         for source in retiring {
             let pack = &chosen[source];
-            // Index first: without it the pack is invisible, and an invisible
-            // pack with nothing pointing at it is only a file to clean up.
+            // Index first. Stopped after it, the pack is still a pack: it is
+            // read without its index and retired by the next compaction. The
+            // other way round would leave an index whose pack is gone, which
+            // is how a lost pack looks.
             for path in [&pack.index_path, &pack.pack_path, &pack.tombstone_path] {
                 match fs::remove_file(path) {
                     Ok(()) => {}
@@ -1794,17 +2159,22 @@ impl FsObjectStore {
             }
             report.packs_rewritten += 1;
         }
-        if self.syncs() {
-            sync_directory(&self.packs_directory());
-        }
+        let synced = sync_directory_strictly(&self.packs_directory());
         self.scan_packs(&scanning, &[])?;
+        synced?;
         Ok(report)
     }
 
     /// Delete what a crashed repack, compaction or writer left behind:
-    /// temporary files, packs that never got an index, and tombstones whose
-    /// pack is gone. Only files older than `grace` are touched, because a
-    /// young one may belong to something still running.
+    /// temporary files, and tombstones whose pack is gone. Only files older
+    /// than `grace` are touched, because a young one may belong to something
+    /// still running.
+    ///
+    /// Nothing under a pack's own name is deleted here but those tombstones.
+    /// A pack file without an index is not a leftover to this code, whatever
+    /// made it: it is read like any other pack, and gets its index back. An
+    /// index without a pack file is a pack that has been lost, and that is
+    /// reported until someone who knows what happened removes it.
     fn remove_leftovers(&self, grace: Duration) -> Result<u64> {
         let cutoff = SystemTime::now()
             .checked_sub(grace)
@@ -1825,33 +2195,183 @@ impl FsObjectStore {
             }
         }
 
+        Ok(removed + self.remove_orphan_tombstones(Some(cutoff))?)
+    }
+
+    /// Delete tombstone files whose pack is gone, index and all: the last
+    /// step of retiring a pack, left undone. With a cutoff, only those at
+    /// least that old.
+    fn remove_orphan_tombstones(&self, cutoff: Option<SystemTime>) -> Result<u64> {
         let Ok(listing) = fs::read_dir(self.packs_directory()) else {
-            return Ok(removed);
+            return Ok(0);
         };
-        let mut indexed = BTreeSet::new();
-        let mut others = Vec::new();
+        let mut packs = BTreeSet::new();
+        let mut tombstones = Vec::new();
         for entry in listing {
             let entry = entry.map_err(io_err("scan the packs directory"))?;
             let file_name = entry.file_name().to_string_lossy().to_string();
-            if let Some(name) = pack_name(&file_name, ".idx") {
-                indexed.insert(name.to_string());
-            } else if let Some(name) =
-                pack_name(&file_name, ".pack").or_else(|| pack_name(&file_name, ".del"))
+            if let Some(name) =
+                pack_name(&file_name, ".pack").or_else(|| pack_name(&file_name, ".idx"))
             {
-                others.push((name.to_string(), entry));
+                packs.insert(name.to_string());
+            } else if let Some(name) = pack_name(&file_name, ".del") {
+                tombstones.push((name.to_string(), entry));
             }
         }
-        let mut changed = false;
-        for (name, entry) in others {
-            if !indexed.contains(&name) && stale(&entry) && fs::remove_file(entry.path()).is_ok() {
+        let mut removed = 0u64;
+        for (name, entry) in tombstones {
+            let old_enough = cutoff.is_none_or(|cutoff| {
+                entry
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .is_ok_and(|written| written <= cutoff)
+            });
+            if !packs.contains(&name) && old_enough && fs::remove_file(entry.path()).is_ok() {
                 removed += 1;
-                changed = true;
             }
         }
-        if changed && self.syncs() {
+        if removed > 0 && self.syncs() {
             sync_directory(&self.packs_directory());
         }
         Ok(removed)
+    }
+
+    /// Turn every pack back into loose objects.
+    ///
+    /// This is the way back for a store that has to be opened by a build
+    /// from before packs existed. Such a build reads only loose objects: it
+    /// would find every packed one missing, and a collection run by it would
+    /// delete whatever those were keeping alive. After an unpack that leaves
+    /// no pack behind, the store is at format 1 again and holds nothing an
+    /// older build cannot see.
+    ///
+    /// Each object still wanted is written as a loose file — with its pack's
+    /// age, so a store unpacked is not a store made young — and the files and
+    /// their directories are forced down before any pack is deleted, whatever
+    /// the store's durability. Objects removed from a pack stay removed. A
+    /// pack holding an object that does not read back is left where it is and
+    /// reported, and the store stays at format 2 for as long as it is there.
+    pub fn unpack(&self, options: &UnpackOptions) -> Result<UnpackReport> {
+        let _maintenance = self.maintenance();
+        let mut report = UnpackReport {
+            dry_run: options.dry_run,
+            format: self.format(),
+            ..Default::default()
+        };
+        let packs = self.sound_packs_read_afresh()?;
+
+        let mut written: Vec<PathBuf> = Vec::new();
+        let mut done: BTreeSet<ObjectId> = BTreeSet::new();
+        // Packs that hold something no loose file could be made for.
+        let mut irreplaceable: BTreeSet<usize> = BTreeSet::new();
+        for (source, pack) in packs.packs.iter().enumerate() {
+            for entry in pack.entries() {
+                if pack.is_buried(&entry.id) {
+                    continue;
+                }
+                if !done.insert(entry.id) {
+                    continue;
+                }
+                if matches!(self.get_loose(&entry.id), Ok(Some(_))) {
+                    report.objects_already_loose += 1;
+                    // Sound, but perhaps not flushed yet, and about to be
+                    // the only copy.
+                    if !options.dry_run {
+                        written.push(self.loose_path(&entry.id));
+                    }
+                    continue;
+                }
+                let object = match packs.read(&entry.id) {
+                    Ok(Some(object)) => object,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        for (holder, other) in packs.packs.iter().enumerate() {
+                            if other.find_live(&entry.id).is_some() {
+                                irreplaceable.insert(holder);
+                            }
+                        }
+                        irreplaceable.insert(source);
+                        report.damaged.push((entry.id, e.to_string()));
+                        continue;
+                    }
+                };
+                if options.dry_run {
+                    report.objects_unpacked += 1;
+                    report.bytes_unpacked += object.bytes.len() as u64;
+                    continue;
+                }
+                let stored = packs.written_at(&entry.id).flatten();
+                let (path, wrote) =
+                    self.restore_loose(&entry.id, object.kind, &object.bytes, stored)?;
+                if wrote {
+                    report.objects_unpacked += 1;
+                    report.bytes_unpacked += object.bytes.len() as u64;
+                } else {
+                    // Stored again since it was looked for a moment ago.
+                    report.objects_already_loose += 1;
+                }
+                written.push(path);
+            }
+        }
+        report.packs_removed = (packs.packs.len() - irreplaceable.len()) as u64;
+        if options.dry_run {
+            return Ok(report);
+        }
+
+        // Every loose file that now stands in for a packed object, then
+        // every directory one is in, before the first pack goes.
+        let mut directories: BTreeSet<PathBuf> = BTreeSet::new();
+        for path in &written {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(cfg!(windows))
+                .open(path)
+                .map_err(io_err("open object for sync"))?;
+            sync_file(&file, "sync object")?;
+            if let Some(parent) = path.parent() {
+                directories.insert(parent.to_path_buf());
+            }
+        }
+        for directory in &directories {
+            sync_directory_strictly(directory)?;
+        }
+        if !directories.is_empty() {
+            sync_directory_strictly(&self.root.join("loose"))?;
+        }
+
+        let directory = self.packs_directory();
+        let emptied = {
+            let scanning = self.scan_lock();
+            for (source, pack) in packs.packs.iter().enumerate() {
+                if irreplaceable.contains(&source) {
+                    continue;
+                }
+                for path in [&pack.index_path, &pack.pack_path, &pack.tombstone_path] {
+                    match fs::remove_file(path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(io_err("retire pack")(e)),
+                    }
+                }
+            }
+            self.remove_orphan_tombstones(None)?;
+            if directory.exists() {
+                sync_directory_strictly(&directory)?;
+            }
+            self.scan_packs(&scanning, &[])?;
+            pack_listing(&directory)?.is_empty()
+        };
+        // Only a store with no pack file of any kind left is a format 1
+        // store again. The version goes down after the last pack is gone,
+        // the mirror of going up before the first one arrives.
+        if emptied && self.format() != STORE_FORMAT_V1 {
+            self.write_format(STORE_FORMAT_V1)?;
+        }
+        if emptied {
+            let _ = fs::remove_dir(&directory);
+        }
+        report.format = self.format();
+        Ok(report)
     }
 }
 
@@ -1892,7 +2412,7 @@ mod tests {
         for (id, kind, bytes) in ordered {
             writer.add(id, kind, bytes, SystemTime::now()).unwrap();
         }
-        let sealed = writer.seal(false).unwrap();
+        let sealed = writer.seal().unwrap();
         let (pack, index, _) = Pack::paths(dir, &sealed.name);
         place(&sealed.pack.0, &pack, "publish pack").unwrap();
         place(&sealed.index.0, &index, "publish pack index").unwrap();
@@ -1903,7 +2423,7 @@ mod tests {
         match result {
             Ok(_) => panic!("the pack opened"),
             Err(Unusable::Gone) => "gone".to_string(),
-            Err(Unusable::Because(why)) => why,
+            Err(Unusable::Because(why)) | Err(Unusable::Damaged(why)) => why,
         }
     }
 
@@ -1969,6 +2489,20 @@ mod tests {
         assert_eq!(checksum_of(&content[..body])[..], content[body..]);
     }
 
+    /// The pack opened, and not from the index file: what was wrong with it?
+    fn rebuilt(dir: &Path, name: &str, index: &[u8]) -> String {
+        let pack = Pack::open(dir, name)
+            .ok()
+            .expect("a sound pack opens, whatever its index");
+        assert_eq!(pack.index, index, "not the index that was written");
+        for entry in pack.entries() {
+            pack.read(&entry).unwrap();
+        }
+        pack.index_problem
+            .clone()
+            .expect("the index file was believed")
+    }
+
     #[test]
     fn an_index_is_believed_only_when_everything_agrees() {
         let dir = tempfile::tempdir().unwrap();
@@ -1979,27 +2513,48 @@ mod tests {
         let (pack_path, index_path, _) = Pack::paths(dir.path(), &name);
         let index = fs::read(&index_path).unwrap();
         let pack = fs::read(&pack_path).unwrap();
+        let opened = Pack::open(dir.path(), &name).ok().unwrap();
+        assert!(opened.index_problem.is_none());
+        drop(opened);
 
-        // Any one byte, anywhere.
+        // Any one byte, anywhere: the index is set aside, and the pack is
+        // read from one worked out again that is the same to the byte.
         for at in [0, 9, 12, INDEX_HEADER_LEN + 3, index.len() - 1] {
             let mut bad = index.clone();
             bad[at] ^= 0x01;
             fs::write(&index_path, &bad).unwrap();
-            assert!(Pack::open(dir.path(), &name).is_err(), "byte {at}");
+            rebuilt(dir.path(), &name, &index);
         }
         fs::write(&index_path, &index[..index.len() - 7]).unwrap();
-        assert!(why(Pack::open(dir.path(), &name)).contains("checksum"));
+        assert!(rebuilt(dir.path(), &name, &index).contains("checksum"));
         fs::write(&index_path, b"short").unwrap();
-        assert!(why(Pack::open(dir.path(), &name)).contains("cut short"));
+        assert!(rebuilt(dir.path(), &name, &index).contains("cut short"));
+        fs::remove_file(&index_path).unwrap();
+        assert!(rebuilt(dir.path(), &name, &index).contains("missing"));
 
-        // A sound index beside a pack it was not built for.
+        // A sound index beside a pack it was not built for. Neither can
+        // vouch for the other now, and the pack cannot vouch for itself.
         fs::write(&index_path, &index).unwrap();
         let mut other = pack.clone();
         let last = other.len() - 1;
         other[last] ^= 0x01;
         fs::write(&pack_path, &other).unwrap();
-        assert!(why(Pack::open(dir.path(), &name)).contains("not built for"));
+        let both = why(Pack::open(dir.path(), &name));
+        assert!(both.contains("not built for"), "{both}");
+        assert!(both.contains("fails its checksum"), "{both}");
+        // And a pack damaged in the middle, with no index to open it by.
+        let mut other = pack.clone();
+        other[PACK_HEADER_LEN as usize + RECORD_HEADER_LEN as usize] ^= 0x01;
+        fs::write(&pack_path, &other).unwrap();
+        fs::remove_file(&index_path).unwrap();
+        assert!(why(Pack::open(dir.path(), &name)).contains("fails its checksum"));
+        fs::write(&pack_path, &pack[..pack.len() - 7]).unwrap();
+        assert!(matches!(
+            Pack::open(dir.path(), &name),
+            Err(Unusable::Damaged(_))
+        ));
 
+        fs::write(&index_path, &index).unwrap();
         fs::remove_file(&pack_path).unwrap();
         assert!(why(Pack::open(dir.path(), &name)).contains("missing"));
         fs::remove_file(&index_path).unwrap();
@@ -2007,13 +2562,17 @@ mod tests {
 
         fs::write(&pack_path, &pack).unwrap();
         fs::write(&index_path, &index).unwrap();
-        assert!(Pack::open(dir.path(), &name).is_ok());
+        assert!(Pack::open(dir.path(), &name)
+            .ok()
+            .unwrap()
+            .index_problem
+            .is_none());
     }
 
     /// An index that checks out and still lies has to be caught too: the
     /// checksum only proves it is the file that was written.
     #[test]
-    fn an_index_that_points_outside_its_pack_is_refused() {
+    fn an_index_that_points_outside_its_pack_is_not_believed() {
         let dir = tempfile::tempdir().unwrap();
         let name = write_pack(
             dir.path(),
@@ -2032,7 +2591,7 @@ mod tests {
         let len_at = INDEX_HEADER_LEN + ID_LEN + 12;
         far[len_at..len_at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         reseal(far);
-        assert!(why(Pack::open(dir.path(), &name)).contains("outside"));
+        assert!(rebuilt(dir.path(), &name, &index).contains("outside"));
 
         let mut swapped = index.clone();
         let (first, second) = (INDEX_HEADER_LEN, INDEX_HEADER_LEN + INDEX_ENTRY_LEN);
@@ -2041,7 +2600,233 @@ mod tests {
         swapped[second..second + INDEX_ENTRY_LEN]
             .copy_from_slice(&index[first..][..INDEX_ENTRY_LEN]);
         reseal(swapped);
-        assert!(why(Pack::open(dir.path(), &name)).contains("id order"));
+        assert!(rebuilt(dir.path(), &name, &index).contains("id order"));
+    }
+
+    /// An index worked out from a pack is the index that was written with
+    /// it, for packs of every shape.
+    #[test]
+    fn an_index_worked_out_from_its_pack_is_the_one_that_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let bodies: Vec<Vec<u8>> = (0..200u32)
+            .map(|i| [&i.to_le_bytes()[..], &vec![7u8; i as usize % 9]].concat())
+            .collect();
+        for count in [0usize, 1, 2, 200] {
+            let objects: Vec<(ObjectKind, &[u8])> = bodies[..count]
+                .iter()
+                .enumerate()
+                .map(|(i, body)| {
+                    let kind = match i % 3 {
+                        0 => ObjectKind::Chunk,
+                        1 => ObjectKind::Tree,
+                        _ => ObjectKind::Application(i as u32),
+                    };
+                    (kind, body.as_slice())
+                })
+                .collect();
+            let name = write_pack(dir.path(), &objects);
+            let (_, index_path, _) = Pack::paths(dir.path(), &name);
+            let index = fs::read(&index_path).unwrap();
+            fs::remove_file(&index_path).unwrap();
+            rebuilt(dir.path(), &name, &index);
+        }
+    }
+
+    /// A collection and a repack decide about a loose file where it lies.
+    /// Moved anywhere else while it is judged, an object that is then kept
+    /// would be missing for as long as the judging took — and for good, if
+    /// the process died before it was put back.
+    #[test]
+    fn a_loose_file_is_judged_where_it_lies() {
+        let (_dir, store) = store();
+        let id = store.put_object(ObjectKind::Tree, b"judged").unwrap();
+        let path = store.loose_path(&id);
+        let seen = std::cell::Cell::new(None);
+        let taken = store
+            .remove_loose_if(&id, |_| {
+                seen.set(Some((
+                    path.exists(),
+                    store.has_object(&id).unwrap(),
+                    store.get_object(&id).is_ok(),
+                )));
+                false
+            })
+            .unwrap();
+        assert_eq!(taken, Taken::StoredAgain);
+        assert_eq!(seen.get(), Some((true, true, true)));
+        assert!(fs::read_dir(store.root().join("tmp"))
+            .unwrap()
+            .next()
+            .is_none());
+        assert_eq!(store.get_object(&id).unwrap().bytes, b"judged");
+
+        assert_eq!(
+            store.remove_loose_if(&id, |_| true).unwrap(),
+            Taken::Removed
+        );
+        assert_eq!(store.remove_loose_if(&id, |_| true).unwrap(), Taken::Gone);
+    }
+
+    /// A loose file that does not read is replaced when its object is stored
+    /// again. The new file takes the name under the lock the old one is
+    /// judged under: arriving between a remover's look at the old file and
+    /// its delete, it would be the file deleted, and the write that made it
+    /// would have reported an object stored that is not there.
+    #[test]
+    fn a_file_stored_while_another_is_judged_is_not_the_one_deleted() {
+        let (_dir, store) = store();
+        let body: &[u8] = b"stored while judged";
+        let id = store.put_object(ObjectKind::Tree, body).unwrap();
+        fs::write(store.loose_path(&id), b"").unwrap();
+        std::thread::scope(|scope| {
+            let writer = std::cell::RefCell::new(None);
+            let taken = store
+                .remove_loose_if(&id, |_| {
+                    writer.replace(Some(
+                        scope.spawn(|| store.write_loose(&id, ObjectKind::Tree, body, false)),
+                    ));
+                    // Long enough for the write to land, were nothing
+                    // holding it back.
+                    std::thread::sleep(Duration::from_millis(300));
+                    true
+                })
+                .unwrap();
+            assert_eq!(taken, Taken::Removed);
+            let written = writer.take().unwrap().join().unwrap();
+            written.unwrap();
+        });
+        assert_eq!(store.get_object(&id).unwrap().bytes, body);
+    }
+
+    /// An object leaving a pack is given a loose file with the pack's age.
+    /// One that already has a loose file was stored again since it was
+    /// packed, and keeps that file and its date.
+    #[test]
+    fn an_object_stored_again_keeps_its_date_when_it_leaves_a_pack() {
+        let (_dir, store) = store();
+        let long_ago = SystemTime::now() - Duration::from_secs(86_400);
+        let body: &[u8] = b"leaving a pack";
+        let id = ObjectId::compute(ObjectKind::Tree, body);
+
+        let (path, wrote) = store
+            .restore_loose(&id, ObjectKind::Tree, body, Some(long_ago))
+            .unwrap();
+        assert!(wrote);
+        let written = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(written <= long_ago + Duration::from_secs(2));
+
+        // Stored again: the date comes forward, and a second restore leaves
+        // the file alone.
+        store.put_object(ObjectKind::Tree, body).unwrap();
+        let fresh = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(fresh > long_ago + Duration::from_secs(3_600));
+        let (_, wrote) = store
+            .restore_loose(&id, ObjectKind::Tree, body, Some(long_ago))
+            .unwrap();
+        assert!(!wrote);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), fresh);
+
+        // A file that does not read is no statement about the object, and
+        // is replaced.
+        fs::write(&path, b"").unwrap();
+        let (_, wrote) = store
+            .restore_loose(&id, ObjectKind::Tree, body, Some(long_ago))
+            .unwrap();
+        assert!(wrote);
+        assert_eq!(store.get_object(&id).unwrap().bytes, body);
+        assert!(fs::read_dir(store.root().join("tmp"))
+            .unwrap()
+            .next()
+            .is_none());
+    }
+
+    /// A store that never syncs its objects has said it can afford to lose
+    /// what it is writing. It has not said so of what a repack deletes.
+    #[test]
+    fn a_repack_syncs_what_it_writes_whatever_the_stores_durability() {
+        use crate::store::sync_probe;
+        let (_dir, store) = store();
+        assert_eq!(store.durability(), Durability::Never);
+        for i in 0..20u8 {
+            store.put_object(ObjectKind::Tree, &[i]).unwrap();
+        }
+        assert_eq!(sync_probe::syncs(), 0, "an object was synced");
+
+        store.repack(&RepackOptions::default()).unwrap();
+        // The store's new format, the pack and its index.
+        assert_eq!(sync_probe::syncs(), 3);
+
+        let before = sync_probe::syncs();
+        for id in store.list_objects().unwrap().into_iter().take(10) {
+            store.remove_object(&id).unwrap();
+        }
+        assert_eq!(sync_probe::syncs(), before, "a removal was synced");
+        store.compact_packs(&CompactOptions::default()).unwrap();
+        assert_eq!(sync_probe::syncs(), before + 2);
+
+        let before = sync_probe::syncs();
+        store.unpack(&UnpackOptions::default()).unwrap();
+        // Ten loose objects and the store's format.
+        assert_eq!(sync_probe::syncs(), before + 11);
+    }
+
+    /// The names of a new pack have to be durable before what it replaces is
+    /// deleted. A directory that will not sync has not made them so.
+    #[test]
+    fn nothing_is_deleted_when_the_packs_directory_will_not_sync() {
+        use crate::store::sync_probe;
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                sync_probe::fail_directory_syncs(false);
+            }
+        }
+        let (_dir, store) = store();
+        let ids: Vec<ObjectId> = (0..20u8)
+            .map(|i| store.put_object(ObjectKind::Tree, &[i]).unwrap())
+            .collect();
+        let loose = |store: &FsObjectStore| {
+            let mut count = 0;
+            store
+                .for_each_loose(|_, _| {
+                    count += 1;
+                    Ok(())
+                })
+                .unwrap();
+            count
+        };
+
+        let _restore = Restore;
+        sync_probe::fail_directory_syncs(true);
+        assert!(store.repack(&RepackOptions::default()).is_err());
+        assert_eq!(loose(&store), 20, "loose objects went without their pack");
+        sync_probe::fail_directory_syncs(false);
+        let report = store.repack(&RepackOptions::default()).unwrap();
+        assert_eq!(report.loose_removed, 20);
+        assert_eq!(loose(&store), 0);
+
+        for id in &ids[..10] {
+            store.remove_object(id).unwrap();
+        }
+        let packs = pack_files(&store, "pack");
+        sync_probe::fail_directory_syncs(true);
+        assert!(store.compact_packs(&CompactOptions::default()).is_err());
+        for pack in &packs {
+            assert!(pack.exists(), "a pack was retired for an unsynced one");
+        }
+        assert!(store.unpack(&UnpackOptions::default()).is_err());
+        for pack in &packs {
+            assert!(pack.exists(), "a pack went for unsynced loose objects");
+        }
+        sync_probe::fail_directory_syncs(false);
+
+        let reopened = FsObjectStore::open(store.root()).unwrap();
+        for store in [&store, &reopened] {
+            for id in &ids[10..] {
+                assert!(store.get_object(id).is_ok());
+            }
+            assert_eq!(store.list_objects().unwrap().len(), 10);
+        }
     }
 
     #[test]
@@ -2216,14 +3001,13 @@ mod tests {
     }
 
     #[test]
-    fn only_old_leftovers_are_cleaned() {
+    fn only_old_leftovers_are_cleaned_and_never_a_pack() {
         let (_dir, store) = store();
         let id = store.put_object(ObjectKind::Tree, b"kept").unwrap();
         store.repack(&RepackOptions::default()).unwrap();
         let name = "0".repeat(32);
         let stray = [
             store.root().join("tmp").join("pack-1.2.pack"),
-            store.packs_directory().join(format!("pack-{name}.pack")),
             store.packs_directory().join(format!("pack-{name}.del")),
         ];
         for path in &stray {
@@ -2239,10 +3023,21 @@ mod tests {
         );
         assert!(stray.iter().all(|path| path.exists()));
 
-        assert_eq!(store.remove_leftovers(Duration::ZERO).unwrap(), 3);
+        assert_eq!(store.remove_leftovers(Duration::ZERO).unwrap(), 2);
         assert!(stray.iter().all(|path| !path.exists()));
         assert!(unrelated.exists());
+
+        // Tombstones are leftovers only once their pack is gone, and a pack
+        // file is never one — with an index or without, however old.
+        store.remove_object(&id).unwrap();
+        let own: Vec<PathBuf> = ["pack", "idx", "del"]
+            .iter()
+            .flat_map(|extension| pack_files(&store, extension))
+            .collect();
+        assert_eq!(own.len(), 3);
+        fs::remove_file(pack_files(&store, "idx").pop().unwrap()).unwrap();
+        assert_eq!(store.remove_leftovers(Duration::ZERO).unwrap(), 0);
         assert_eq!(pack_files(&store, "pack").len(), 1);
-        assert_eq!(store.get_object(&id).unwrap().bytes, b"kept");
+        assert_eq!(pack_files(&store, "del").len(), 1);
     }
 }

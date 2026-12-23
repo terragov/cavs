@@ -110,6 +110,12 @@ pub fn collect(
     read_roots: &dyn Fn() -> Result<Vec<ObjectId>>,
     options: &GcOptions,
 ) -> Result<GcReport> {
+    // Reachability is only as good as what can be read. A pack that cannot
+    // be opened may hold the commit everything else hangs from, and a mark
+    // that does not find it would leave the whole store looking like garbage.
+    // So a collection does not start on a store with a pack it cannot read.
+    store.sound_packs_read_afresh()?;
+
     let frozen = read_roots()?;
     let mut report = GcReport {
         dry_run: options.dry_run,
