@@ -9,22 +9,37 @@
 //! fsynced and renamed into place; storing the same object twice leaves one
 //! file and costs one rename. A reader never sees a half-written object, and a
 //! crash mid-write leaves a stray temporary rather than a corrupt one.
+//!
+//! One file per object is the right shape for writing and the wrong one for
+//! keeping millions of them, so a store can also hold packs — many objects in
+//! one file, see [`crate::pack`]. Nothing is ever written into a pack
+//! directly: an object arrives loose, and a repack moves it later. Every read
+//! looks at the loose file first and at the packs second.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::SystemTime;
 
 use crate::envelope::{DecodeLimits, ObjectEnvelope};
 use crate::error::{ObjectError, Result};
 use crate::id::{ObjectId, ObjectKind};
+use crate::pack::PackSet;
 use crate::walk::{GraphSource, ObjectNode};
 
 /// Magic at the head of every loose object file.
 pub const LOOSE_MAGIC: &[u8; 8] = b"CAVSOBJ\x01";
-/// Layout version of the object directory.
+/// Layout version of the object directory: loose objects only.
 pub const STORE_FORMAT_V1: u16 = 1;
+/// Layout version of a store that has packs. A build that only knows version
+/// 1 would read such a store as missing every object that was packed, so the
+/// version is raised the moment the first pack is written.
+pub const STORE_FORMAT_V2: u16 = 2;
+/// What the `info` file says ahead of the version number.
+const INFO_PREFIX: &str = "cavs-object-store";
 /// Bytes before the canonical object bytes in a loose file.
 const LOOSE_HEADER_LEN: usize = 8 + 2 + 4;
 
@@ -67,11 +82,15 @@ pub struct StoreVerifyReport {
     /// Objects that failed, with the reason, so one bad file does not hide
     /// the rest.
     pub failures: Vec<(ObjectId, String)>,
+    /// Packs the store is not reading, by file name, with the reason. Their
+    /// objects are not in `checked` and not in `failures`: the store cannot
+    /// say what they were.
+    pub ignored_packs: Vec<(String, String)>,
 }
 
 impl StoreVerifyReport {
     pub fn is_clean(&self) -> bool {
-        self.failures.is_empty()
+        self.failures.is_empty() && self.ignored_packs.is_empty()
     }
 }
 
@@ -118,11 +137,29 @@ pub enum Durability {
 
 /// A directory of objects.
 pub struct FsObjectStore {
-    root: PathBuf,
-    limits: DecodeLimits,
-    durability: Durability,
+    pub(crate) root: PathBuf,
+    pub(crate) limits: DecodeLimits,
+    pub(crate) durability: Durability,
     /// Objects written since the last flush, waiting to be made durable.
     pending: Mutex<Vec<PathBuf>>,
+    /// The packs this handle has read the indexes of. Replaced whole, never
+    /// edited, so a reader takes one reference and works from a view that
+    /// cannot change under it.
+    pub(crate) packs: RwLock<Arc<PackSet>>,
+    /// Held to scan the packs directory and to change what is in it, so a
+    /// scan through this handle never reads a directory this handle is half
+    /// way through rearranging.
+    pub(crate) rescan: Mutex<()>,
+    /// Orders scans against the misses that ask for them.
+    pub(crate) scan_clock: AtomicU64,
+    /// One repack, compaction or collection sweep at a time through this
+    /// handle. A removal that ran while a pack was being rewritten would be
+    /// undone by the rewrite.
+    maintenance: Mutex<()>,
+    /// Tombstone files appended to since the last flush.
+    pub(crate) removals: Mutex<BTreeSet<PathBuf>>,
+    /// The layout version `info` records.
+    format: AtomicU16,
 }
 
 impl FsObjectStore {
@@ -132,17 +169,66 @@ impl FsObjectStore {
         fs::create_dir_all(root.join("loose")).map_err(io_err("create object directory"))?;
         fs::create_dir_all(root.join("tmp")).map_err(io_err("create object temp directory"))?;
         let info = root.join("info");
-        if !info.exists() {
-            let mut f = fs::File::create(&info).map_err(io_err("write store info"))?;
-            writeln!(f, "cavs-object-store {STORE_FORMAT_V1}")
-                .map_err(io_err("write store info"))?;
-        }
+        let format = match fs::read(&info) {
+            Ok(raw) => parse_info(&raw)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut f = fs::File::create(&info).map_err(io_err("write store info"))?;
+                writeln!(f, "{INFO_PREFIX} {STORE_FORMAT_V1}")
+                    .map_err(io_err("write store info"))?;
+                STORE_FORMAT_V1
+            }
+            Err(e) => return Err(io_err("read store info")(e)),
+        };
         Ok(FsObjectStore {
             root,
             limits: DecodeLimits::DEFAULT,
             durability: Durability::default(),
             pending: Mutex::new(Vec::new()),
+            // Not read yet: opening a store stays one `stat`, and a handle
+            // that only ever finds its objects loose never reads an index.
+            packs: RwLock::new(Arc::new(PackSet::unloaded())),
+            rescan: Mutex::new(()),
+            scan_clock: AtomicU64::new(0),
+            maintenance: Mutex::new(()),
+            removals: Mutex::new(BTreeSet::new()),
+            format: AtomicU16::new(format),
         })
+    }
+
+    /// The layout version this store's `info` file records.
+    pub fn format(&self) -> u16 {
+        self.format.load(Ordering::Acquire)
+    }
+
+    /// Record that this store now needs a build that reads packs.
+    ///
+    /// Called before the first pack is published, never after: a crash in
+    /// between leaves a version 2 store with no packs, which is harmless,
+    /// where the other order would leave packs an older build walks past.
+    pub(crate) fn require_format_v2(&self) -> Result<()> {
+        if self.format() >= STORE_FORMAT_V2 {
+            return Ok(());
+        }
+        let temporary = self
+            .root
+            .join("tmp")
+            .join(format!("info.{}", writer_suffix()));
+        {
+            let mut f = fs::File::create(&temporary).map_err(io_err("write store info"))?;
+            writeln!(f, "{INFO_PREFIX} {STORE_FORMAT_V2}").map_err(io_err("write store info"))?;
+            if self.durability != Durability::Never {
+                f.sync_all().map_err(io_err("sync store info"))?;
+            }
+        }
+        if let Err(e) = fs::rename(&temporary, self.root.join("info")) {
+            let _ = fs::remove_file(&temporary);
+            return Err(io_err("publish store info")(e));
+        }
+        if self.durability != Durability::Never {
+            sync_directory(&self.root);
+        }
+        self.format.store(STORE_FORMAT_V2, Ordering::Release);
+        Ok(())
     }
 
     /// Use different decode limits, e.g. to admit payload-sized objects.
@@ -198,10 +284,9 @@ impl FsObjectStore {
         // The names have to be durable too, or a surviving object could still
         // be unreachable after a crash.
         for directory in directories {
-            if let Ok(handle) = fs::File::open(&directory) {
-                let _ = handle.sync_all();
-            }
+            sync_directory(&directory);
         }
+        self.sync_removals()?;
         Ok(forced)
     }
 
@@ -215,7 +300,7 @@ impl FsObjectStore {
 
     /// Two-level fan-out on the first byte, so a large store does not put a
     /// million entries in one directory.
-    fn loose_path(&self, id: &ObjectId) -> PathBuf {
+    pub(crate) fn loose_path(&self, id: &ObjectId) -> PathBuf {
         let hex = id.to_hex();
         self.root.join("loose").join(&hex[..2]).join(&hex[2..])
     }
@@ -225,12 +310,26 @@ impl FsObjectStore {
         self.put_object(envelope.kind, &envelope.canonical_bytes())
     }
 
-    /// Every object in the store, in id order.
+    /// Every object in the store, in id order: the loose ones and the packed
+    /// ones that have not been removed, each once however many copies exist.
     pub fn list_objects(&self) -> Result<Vec<ObjectId>> {
         let mut out = BTreeSet::new();
+        self.for_each_loose(|id, _| {
+            out.insert(id);
+            Ok(())
+        })?;
+        self.packed_ids(&mut out)?;
+        Ok(out.into_iter().collect())
+    }
+
+    /// Visit every loose object file, in no particular order.
+    pub(crate) fn for_each_loose(
+        &self,
+        mut visit: impl FnMut(ObjectId, &fs::DirEntry) -> Result<()>,
+    ) -> Result<()> {
         let loose = self.root.join("loose");
         let Ok(shards) = fs::read_dir(&loose) else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         for shard in shards {
             let shard = shard.map_err(io_err("scan object shard"))?;
@@ -246,11 +345,11 @@ impl FsObjectStore {
                 let entry = entry.map_err(io_err("scan object shard"))?;
                 let name = entry.file_name().to_string_lossy().to_string();
                 if let Some(id) = ObjectId::parse_hex(&format!("{prefix}{name}")) {
-                    out.insert(id);
+                    visit(id, &entry)?;
                 }
             }
         }
-        Ok(out.into_iter().collect())
+        Ok(())
     }
 
     pub fn object_count(&self) -> Result<u64> {
@@ -261,7 +360,9 @@ impl FsObjectStore {
     /// stopping at the first one.
     pub fn verify_all(&self) -> Result<StoreVerifyReport> {
         let mut report = StoreVerifyReport::default();
-        for id in self.list_objects()? {
+        let ids = self.list_objects()?;
+        report.ignored_packs = self.packs_cached()?.ignored().to_vec();
+        for id in ids {
             match self.verify_object(&id) {
                 Ok(ok) => {
                     report.checked += 1;
@@ -300,26 +401,115 @@ impl FsObjectStore {
     /// Used by collection to keep anything young: an object written a moment
     /// ago may belong to a transaction that has not published its reference
     /// yet, and to a mark-and-sweep that is indistinguishable from garbage.
-    pub fn object_written_at(&self, id: &ObjectId) -> Result<Option<std::time::SystemTime>> {
+    ///
+    /// A loose copy answers with its own timestamp, which storing the object
+    /// again refreshes. An object that is only packed answers with its pack's,
+    /// which is never older than the moment any object in it was last stored.
+    pub fn object_written_at(&self, id: &ObjectId) -> Result<Option<SystemTime>> {
         match fs::metadata(self.loose_path(id)) {
             Ok(metadata) => Ok(metadata.modified().ok()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.packed_written_at(id),
             Err(e) => Err(io_err("stat object")(e)),
         }
     }
 
     /// Delete an object. Returns whether it was there.
+    ///
+    /// The loose copy is unlinked and every pack that holds the object records
+    /// a tombstone for it; the bytes leave a pack when it is next compacted.
+    /// A tombstone is made durable the way an object is: at once under
+    /// [`Durability::PerObject`], on [`FsObjectStore::flush`] otherwise. One
+    /// that a crash loses brings back an object nothing refers to, which the
+    /// next collection removes again.
     pub fn remove_object(&self, id: &ObjectId) -> Result<bool> {
+        let _maintenance = self.maintenance();
+        self.remove_object_unguarded(id)
+    }
+
+    /// Wait for whatever maintenance is running through this handle, and
+    /// keep any other from starting until the guard is dropped.
+    pub(crate) fn maintenance(&self) -> MutexGuard<'_, ()> {
+        self.maintenance.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Delete an object unless it was stored after `cutoff`. `None` means it
+    /// was, and is still there; otherwise as [`FsObjectStore::remove_object`].
+    /// For a caller that already holds [`FsObjectStore::maintenance`].
+    ///
+    /// Looking at the timestamp and then deleting would leave a moment in
+    /// between for the object to be stored again and deleted anyway. So the
+    /// loose file is taken out of the way first and judged afterwards, and
+    /// the packed copies are only buried once it has been judged stale: an
+    /// object stored again at any point either shows a fresh file here or is
+    /// written to a new one this never touches.
+    pub(crate) fn remove_object_unless_written_since(
+        &self,
+        id: &ObjectId,
+        cutoff: SystemTime,
+    ) -> Result<Option<bool>> {
+        let loose = self.take_loose(id, |written| written.is_some_and(|w| w <= cutoff))?;
+        if loose == Taken::StoredAgain {
+            return Ok(None);
+        }
+        let packed = self.tombstone_packed(id)?;
+        Ok(Some(packed || loose == Taken::Removed))
+    }
+
+    /// Delete an object's loose file if `stale` says so of its timestamp.
+    ///
+    /// The file is moved aside before its timestamp is read. A writer storing
+    /// the object again touches the file and then looks for it by name, so
+    /// one of the two always notices the other: either the touch shows here
+    /// and the file goes back, or the writer finds the name gone and writes
+    /// the object afresh.
+    pub(crate) fn take_loose(
+        &self,
+        id: &ObjectId,
+        stale: impl Fn(Option<SystemTime>) -> bool,
+    ) -> Result<Taken> {
+        let path = self.loose_path(id);
+        let aside =
+            self.root
+                .join("tmp")
+                .join(format!("taken-{}.{}", id.to_hex(), writer_suffix()));
+        match fs::rename(&path, &aside) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Taken::Gone),
+            Err(e) => return Err(io_err("set an object aside")(e)),
+        }
+        let written = fs::metadata(&aside)
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        if stale(written) {
+            fs::remove_file(&aside).map_err(io_err("remove object"))?;
+            return Ok(Taken::Removed);
+        }
+        if let Err(e) = fs::rename(&aside, &path) {
+            // Refused because the writer has already put a new file there,
+            // which is as good. Anything else is worth hearing about.
+            let replaced = path.exists();
+            let _ = fs::remove_file(&aside);
+            if !replaced {
+                return Err(io_err("put a stored-again object back")(e));
+            }
+        }
+        Ok(Taken::StoredAgain)
+    }
+
+    /// [`FsObjectStore::remove_object`] for a caller that already holds
+    /// [`FsObjectStore::maintenance`].
+    pub(crate) fn remove_object_unguarded(&self, id: &ObjectId) -> Result<bool> {
+        let packed = self.tombstone_packed(id)?;
         let path = self.loose_path(id);
         match fs::remove_file(&path) {
             Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(packed),
             Err(e) => Err(io_err("remove object")(e)),
         }
     }
 
     /// Read the raw file for an object, header included.
-    fn read_loose(&self, id: &ObjectId) -> Result<Option<(ObjectKind, Vec<u8>)>> {
+    pub(crate) fn read_loose(&self, id: &ObjectId) -> Result<Option<(ObjectKind, Vec<u8>)>> {
         let path = self.loose_path(id);
         let raw = match fs::read(&path) {
             Ok(raw) => raw,
@@ -342,6 +532,16 @@ impl FsObjectStore {
         let kind = ObjectKind::from_tag(tag).ok_or(ObjectError::UnknownKind(tag))?;
         Ok(Some((kind, raw[LOOSE_HEADER_LEN..].to_vec())))
     }
+}
+
+/// What became of a loose file something tried to delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Taken {
+    Removed,
+    /// There was no loose file.
+    Gone,
+    /// The object was stored again, and its file is still there.
+    StoredAgain,
 }
 
 /// A name no other writer of a temporary file can be using right now.
@@ -374,10 +574,26 @@ impl ObjectStore for FsObjectStore {
         let id = ObjectId::compute(kind, bytes);
         let path = self.loose_path(&id);
         // Idempotent: the same object is the same file, so a second write has
-        // nothing to do.
-        if path.exists() {
-            return Ok(id);
+        // no bytes to store. It does have something to say: whoever stores an
+        // object is about to reference it, and collection tells a transaction
+        // in flight from garbage by how recently its objects were written. So
+        // the file's timestamp is brought forward — best effort, because an
+        // object that could not be touched is still stored.
+        //
+        // The file is looked for again after it is touched, and that order is
+        // what makes this safe against a repack or a collection, which move
+        // a loose file aside before they read its timestamp one last time:
+        // either they see this touch and put the file back, or this sees the
+        // file gone and writes it again.
+        match touch(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ if path.exists() => return Ok(id),
+            _ => {}
         }
+        // Only the loose file is consulted. An object that is already in a
+        // pack is written loose again all the same: the copy costs one small
+        // file until the next repack, and it is what carries the fresh
+        // timestamp — a pack's is shared by everything in it.
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(io_err("create object shard"))?;
         }
@@ -422,12 +638,18 @@ impl ObjectStore for FsObjectStore {
     }
 
     fn has_object(&self, id: &ObjectId) -> Result<bool> {
-        Ok(self.loose_path(id).exists())
+        if self.loose_path(id).exists() {
+            return Ok(true);
+        }
+        self.has_packed(id)
     }
 
     fn get_object(&self, id: &ObjectId) -> Result<StoredObject> {
         let Some((kind, bytes)) = self.read_loose(id)? else {
-            return Err(ObjectError::NotFound(id.to_hex()));
+            return match self.read_packed(id)? {
+                Some(object) => Ok(object),
+                None => Err(ObjectError::NotFound(id.to_hex())),
+            };
         };
         let actual = ObjectId::compute(kind, &bytes);
         if actual != *id {
@@ -464,12 +686,16 @@ impl ObjectStore for FsObjectStore {
 /// a chunk has no dependencies by construction, so reading megabytes of it to
 /// learn that would be waste. Only a structural object is read in full, and
 /// only structural objects are ever large in count rather than in bytes.
+///
+/// A packed object is cheaper still: its class and size are in the pack's
+/// index, already in memory, so a packed chunk is resolved without touching
+/// the disk at all.
 impl GraphSource for FsObjectStore {
     fn lookup(&self, id: &ObjectId) -> Result<Option<ObjectNode>> {
         let path = self.loose_path(id);
         let mut file = match fs::File::open(&path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return self.lookup_packed(id),
             Err(e) => return Err(io_err("open object")(e)),
         };
         let stored_len = file
@@ -511,8 +737,49 @@ impl GraphSource for FsObjectStore {
     }
 }
 
-fn io_err(what: &'static str) -> impl Fn(std::io::Error) -> ObjectError {
+pub(crate) fn io_err(what: &'static str) -> impl Fn(std::io::Error) -> ObjectError {
     move |source| ObjectError::Io { what, source }
+}
+
+/// Bring a file's modification time forward to now.
+pub(crate) fn touch(path: &Path) -> std::io::Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_modified(SystemTime::now())
+}
+
+/// Make the names in a directory durable, where the platform can. Windows
+/// will not open a directory this way, and there the error is the answer.
+pub(crate) fn sync_directory(directory: &Path) {
+    if let Ok(handle) = fs::File::open(directory) {
+        let _ = handle.sync_all();
+    }
+}
+
+/// Read the layout version out of an `info` file.
+///
+/// An empty or cut-short file is version 1: that is what a crash between
+/// creating the file and writing its one line leaves behind, and only the
+/// first version was ever written that way — a later one is renamed into
+/// place whole. A version this build does not know is refused rather than
+/// guessed at — reading a newer layout as an older one is how objects that are
+/// there get reported missing.
+fn parse_info(raw: &[u8]) -> Result<u16> {
+    let unreadable = || ObjectError::Corrupt("the store's info file is unreadable".to_string());
+    let text = std::str::from_utf8(raw).map_err(|_| unreadable())?.trim();
+    if format!("{INFO_PREFIX} {STORE_FORMAT_V1}").starts_with(text) {
+        return Ok(STORE_FORMAT_V1);
+    }
+    let version: u16 = text
+        .strip_prefix(INFO_PREFIX)
+        .and_then(|rest| rest.trim().parse().ok())
+        .ok_or_else(unreadable)?;
+    match version {
+        STORE_FORMAT_V1 | STORE_FORMAT_V2 => Ok(version),
+        0 => Err(unreadable()),
+        newer => Err(ObjectError::UnsupportedFormat(newer)),
+    }
 }
 
 #[cfg(test)]

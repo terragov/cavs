@@ -16,6 +16,7 @@ pub mod error;
 pub mod gc;
 pub mod id;
 pub mod negotiate;
+pub mod pack;
 pub mod promise;
 pub mod sign;
 pub mod store;
@@ -34,6 +35,10 @@ pub use id::{HashAlgorithm, ObjectId, ObjectKind, OBJECT_DOMAIN};
 pub use negotiate::{
     bloom_of, Agreement, BloomHaveSet, Capabilities, HaveForm, HaveSummary, PROTOCOL_V2,
 };
+pub use pack::{
+    CompactOptions, CompactReport, PackStats, RepackOptions, RepackReport, RepackSkip,
+    PACK_FORMAT_V1, PACK_INDEX_MAGIC, PACK_MAGIC,
+};
 pub use promise::{ObjectPresence, PromiseLog, Promises};
 pub use sign::{
     key_id, sign_bundle_checksum, sign_root, verify_root, verify_signatures, KeyId, KeyRing,
@@ -41,7 +46,7 @@ pub use sign::{
 };
 pub use store::{
     Durability, FsObjectStore, ObjectStore, StoreVerifyReport, StoredObject, VerifyResult,
-    STORE_FORMAT_V1,
+    STORE_FORMAT_V1, STORE_FORMAT_V2,
 };
 pub use walk::{
     compute_missing, walk_reachable, GraphSource, HaveNothing, HaveSet, KindFilter, MissingPlan,

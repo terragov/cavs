@@ -160,6 +160,12 @@ pub fn collect(
         return Ok(report);
     }
 
+    // A repack deletes loose files in favour of the pack it has just
+    // written, and for a moment in the middle of that an object stored again
+    // answers with its pack's age instead of its own. The sweep waits its
+    // turn, so the timestamps it reads are ones nothing is half way through
+    // moving.
+    let _maintenance = store.maintenance();
     for id in candidates {
         // And one last check per object: a writer that raced the sweep leaves
         // a fresh mtime, and a fresh object is not garbage.
@@ -171,12 +177,25 @@ pub fn collect(
             .get_object(&id)
             .map(|object| object.bytes.len() as u64)
             .unwrap_or(0);
-        if !options.dry_run && !store.remove_object(&id)? {
-            // Someone else got there first, which is fine.
-            continue;
+        if !options.dry_run {
+            match store.remove_object_unless_written_since(&id, cutoff)? {
+                // Stored again between that check and this line.
+                None => {
+                    report.kept_by_grace += 1;
+                    continue;
+                }
+                // Someone else got there first, which is fine.
+                Some(false) => continue,
+                Some(true) => {}
+            }
         }
         report.removed.push(id);
         report.bytes_removed += size;
+    }
+    // Removing an object from a pack is an append to the pack's tombstones.
+    // One sync for the sweep, not one for each.
+    if !options.dry_run {
+        store.sync_removals()?;
     }
 
     Ok(report)
