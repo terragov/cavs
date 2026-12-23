@@ -17,6 +17,7 @@ to the layer above, which stores its schema in the opaque body of an object.
 | `id` | Object classes and domain-separated identity |
 | `envelope` | The canonical wire form, and a decoder that rejects every other |
 | `store` | A directory of objects, atomic and self-describing |
+| `pack` | Many objects in one file, for a store too large to keep loose |
 | `walk` | Reachability, budgeted against a hostile graph |
 | `negotiate` | Capabilities, and have-sets exact or probabilistic |
 | `bundle` | A verifiable subgraph in one file |
@@ -53,6 +54,66 @@ a power cut but every object against the reference that names it: write,
 **Absence has three meanings.** Here, promised, or missing — and only the last
 is a problem. Without that distinction a metadata-only clone is indistinguishable
 from a damaged store.
+
+## Packs
+
+An object is always written as its own file, `loose/<2 hex>/<rest>`. That is
+the right shape for writing — one atomic rename, no shared state — and the
+wrong one for keeping millions of small objects, which cost an inode each and
+are slow to copy. So a store can be repacked:
+
+```rust
+let report = store.repack(&RepackOptions::default().with_min_age(Duration::from_secs(3600)))?;
+let report = store.compact_packs(&CompactOptions::default())?;
+let stats = store.pack_stats()?;
+```
+
+`repack` moves loose objects into `packs/pack-<name>.pack`, each with a
+`pack-<name>.idx` beside it, and deletes a loose file only once the pack and
+its index are durable and published. Nothing else about the store changes:
+writes still land loose, and every read — `get_object`, `has_object`, a walk, a
+bundle, a collection — looks at the loose file first and the packs second, and
+verifies what it reads against the id either way. A handle that was open before
+another one repacked or compacted finds the new packs on its next miss, for the
+price of one `stat`.
+
+**The index is never trusted.** It carries the pack's checksum and its own. One
+that is cut short, edited, or belongs to another pack is ignored and reported
+(`PackStats::ignored_packs`, `StoreVerifyReport::ignored_packs`), never read
+around; the pack it was for is left where it is.
+
+**Removal is a tombstone.** `remove_object` and a collection cannot cut an
+object out of the middle of a pack, so they append its id to
+`pack-<name>.del`, each record checksummed on its own so a torn append loses
+one removal and no more. The object is gone from every read at once; its bytes
+stay until `compact_packs` rewrites the pack without them. By default a pack is
+rewritten once 30% of it is dead, and `folding_packs_under` merges the small
+packs that frequent repacking leaves behind.
+
+**A pack is as old as the youngest object in it.** A collection tells garbage
+from a transaction in flight by when an object was last stored, so storing an
+object again brings its timestamp forward — and writes a loose copy if the only
+one was packed, because a pack's timestamp is shared by everything in it. The
+next repack packs that copy again and buries the older one. Compaction keeps
+the ages it found, so compacting often does not keep garbage alive.
+
+**A crash leaves nothing to repair.** A pack is written under `tmp/`, synced,
+renamed, and only then indexed; a pack without an index is invisible, and the
+next repack or compaction deletes what an interrupted one left, once it is
+older than `leftover_grace`.
+
+Run one repack, compaction or collection at a time on a store. A handle
+serialises its own; nothing serialises two processes.
+
+### Store format 2
+
+The `info` file of a store says `cavs-object-store 1` until its first pack is
+written and `cavs-object-store 2` from then on (`FsObjectStore::format`,
+`STORE_FORMAT_V2`). **A store that has been repacked needs this version of the
+crate or newer.** An older build does not look at `info` and would read a
+packed store as missing every packed object; this one refuses a version it
+does not know with `ObjectError::UnsupportedFormat` instead of guessing. A
+store that is never repacked stays at version 1 and readable by both.
 
 ## Bundles
 

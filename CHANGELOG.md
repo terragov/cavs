@@ -18,12 +18,55 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (1.65 GB, M5 Pro): no read-back and the parallel hash took its commit from
   2.7 s to 2.0 s; writing and hashing side by side, a further 7%.
 
+- **`cavs-object`: `FsObjectStore::open` reads `info`** and refuses a layout
+  version it does not know with `ObjectError::UnsupportedFormat`. It used to
+  ignore the file.
+
+- **`cavs-object`: storing an object that is already there brings its
+  timestamp forward.** `put_object` returned without touching the file, so an
+  object written again by a transaction in flight looked as old as its first
+  copy, and a collection's grace period did not cover it. The loose file's
+  modification time is now set to the moment of the second write, and an
+  object held only in a pack is written loose again for the same reason.
+  `collect` sets a candidate's file aside before it reads that timestamp one
+  last time, which closes the moment between looking and deleting in which an
+  object stored again could still be removed.
+
+- **`cavs-object`: `StoreVerifyReport` has an `ignored_packs` field**, and
+  `is_clean` is false while it is not empty.
+
 ### Added
 
 - **`cavs-hash`: `Hasher` is `Clone`, and `Hasher::update_parallel`** hashes a
   large input across cores under the new `parallel` feature (`blake3/rayon`);
   the digest is the same as `update`'s. `PARALLEL_UPDATE_MIN` (128 KiB) is
   where it starts to pay.
+
+- **`cavs-object`: a store can keep its objects in packs.** One file per
+  object costs an inode each, and a store of millions of small objects runs
+  out of them and is slow to copy. `FsObjectStore::repack` moves loose
+  objects into `packs/pack-<name>.pack` with an index beside each
+  (`RepackOptions`: a minimum age, a pack size limit — 256 MiB by default — and
+  a dry run), and deletes a loose file only once its pack and index are
+  durable and published. Writes are unchanged and still land loose; every
+  read (`get_object`, `has_object`, `lookup`, `list_objects`, `verify_all`,
+  walks, bundles, `collect`) looks at the loose file first and the packs
+  second, and a handle opened before another one repacked finds the new packs
+  on its next miss. An index that is damaged or belongs to another pack is
+  ignored and reported, never trusted. Removing a packed object appends a
+  checksummed tombstone to `pack-<name>.del`; `FsObjectStore::compact_packs`
+  (`CompactOptions`: rewrite a pack once 30% of it is dead, or forced, and
+  optionally fold small packs together) rewrites packs without what was
+  removed, publishing the replacement before it retires the original.
+  `FsObjectStore::pack_stats` reports packs, packed and loose objects, bytes
+  and tombstoned bytes. See the crate README for the format and the rules.
+
+- **`cavs-object`: store format 2.** `info` is rewritten to
+  `cavs-object-store 2` before a store's first pack is published
+  (`STORE_FORMAT_V2`, `FsObjectStore::format`). **A store that has been
+  repacked needs this version of the crate or newer**: an older build does
+  not read packs and would report every packed object missing. A store that
+  is never repacked stays at version 1.
 
 ## [1.8.0] — zstd 0.14, re-encoding repack, sync modes, cheaper ledger saves
 
