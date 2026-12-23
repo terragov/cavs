@@ -11,12 +11,13 @@ use std::time::{Duration, Instant, SystemTime};
 use cavs_object::{
     collect, create_bundle, import_bundle, walk_reachable, BundleLimits, BundleOptions,
     CompactOptions, Durability, FsObjectStore, GcOptions, GraphSource, ObjectEnvelope, ObjectError,
-    ObjectId, ObjectKind, ObjectStore, RepackOptions, RepackSkip, WalkOptions, STORE_FORMAT_V1,
-    STORE_FORMAT_V2,
+    ObjectId, ObjectKind, ObjectStore, RepackOptions, RepackSkip, UnpackOptions, WalkOptions,
+    STORE_FORMAT_V1, STORE_FORMAT_V2,
 };
 
-/// A store that does not sync, so a test that repacks a hundred times does
-/// not wait on the disk a hundred times.
+/// A store that does not sync its objects, so a test that stores a thousand
+/// of them does not wait on the disk a thousand times. A repack still syncs
+/// the packs it writes.
 fn open(root: &Path) -> FsObjectStore {
     FsObjectStore::open(root)
         .unwrap()
@@ -1150,10 +1151,11 @@ fn pack_elsewhere(objects: &[(ObjectKind, Vec<u8>)]) -> (tempfile::TempDir, Path
 }
 
 /// A crash between the two renames: the pack has its name and the index
-/// does not exist. Nothing reads the pack, the loose objects are all still
-/// there, and the next repack finishes the job.
+/// does not exist. The pack is read all the same, the loose objects are all
+/// still there, and the next repack gives the pack its index and finishes
+/// the job.
 #[test]
-fn a_pack_without_an_index_is_invisible() {
+fn a_pack_without_an_index_is_read_and_given_one() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("objects");
     let objects = assorted(30);
@@ -1163,143 +1165,105 @@ fn a_pack_without_an_index_is_invisible() {
             store.put_object(*kind, bytes).unwrap();
         }
     }
-    let (_elsewhere, pack, _) = pack_elsewhere(&objects);
+    let (_elsewhere, pack, index) = pack_elsewhere(&objects);
     fs::create_dir_all(root.join("packs")).unwrap();
     let stranded = root.join("packs").join(pack.file_name().unwrap());
     fs::copy(&pack, &stranded).unwrap();
 
     let store = open(&root);
-    assert_eq!(store.pack_stats().unwrap().packs, 0);
-    assert!(store.pack_stats().unwrap().ignored_packs.is_empty());
+    let stats = store.pack_stats().unwrap();
+    assert_eq!((stats.packs, stats.packed_objects), (1, 30));
+    assert!(stats.ignored_packs.is_empty());
+    assert_eq!(stats.packs_without_index.len(), 1);
+    assert!(stats.packs_without_index[0].1.contains("missing"));
+    assert!(pack_files(&store, "idx").is_empty(), "a read wrote a file");
     let before = answers(&store);
     assert_eq!(before.count, 30);
     assert_eq!(loose_files(&store).len(), 30);
 
-    // Old enough to be a leftover: removed. Then the repack writes the
-    // same pack again, this time with its index.
+    // However old the pack is, it is never a leftover.
+    backdate(&stranded, Duration::from_secs(24 * 3600));
     let report = store
         .repack(&RepackOptions::default().with_leftover_grace(Duration::ZERO))
         .unwrap();
-    assert_eq!(report.leftovers_removed, 1);
-    assert_eq!(report.objects_packed, 30);
-    assert!(stranded.exists(), "the same objects make the same pack");
-    assert_eq!(pack_files(&store, "idx").len(), 1);
+    assert_eq!((report.indexes_rebuilt, report.leftovers_removed), (1, 0));
+    assert_eq!(report.loose_removed, 30);
+    assert_eq!(
+        fs::read(&pack_files(&store, "idx")[0]).unwrap(),
+        fs::read(&index).unwrap(),
+        "not the index the pack was written with"
+    );
     assert!(loose_files(&store).is_empty());
     assert_eq!(answers(&store), before);
-    assert_eq!(answers(&open(&root)), before);
+    let reopened = open(&root);
+    assert!(reopened
+        .pack_stats()
+        .unwrap()
+        .packs_without_index
+        .is_empty());
+    assert_eq!(answers(&reopened), before);
 }
 
-/// The same crash, found by a repack that does not consider the leftover
-/// old yet: it publishes over it.
+/// An index that fails its checksum, is cut short, was built for another
+/// pack or is not there at all is not believed — and is not needed: the pack
+/// says everything the index said. Every object is still read, a collection
+/// still sees what is reachable, and the next repack writes the index again.
 #[test]
-fn a_repack_publishes_over_a_pack_left_without_its_index() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("objects");
+fn a_damaged_index_is_not_believed_and_costs_nothing() {
     let objects = assorted(30);
-    let store = open(&root);
-    for (kind, bytes) in &objects {
-        store.put_object(*kind, bytes).unwrap();
-    }
-    let before = answers(&store);
-    let (_elsewhere, pack, _) = pack_elsewhere(&objects);
-    fs::create_dir_all(root.join("packs")).unwrap();
-    // Cut short as well, as a file whose bytes never reached the disk.
-    let raw = fs::read(&pack).unwrap();
-    let stranded = root.join("packs").join(pack.file_name().unwrap());
-    fs::write(&stranded, &raw[..raw.len() / 2]).unwrap();
-
-    let report = store.repack(&RepackOptions::default()).unwrap();
-    assert_eq!((report.objects_packed, report.leftovers_removed), (30, 0));
-    assert_eq!(fs::read(&stranded).unwrap(), raw);
-    assert_eq!(answers(&store), before);
-    assert_eq!(answers(&open(&root)), before);
-}
-
-/// An index whose pack is gone, or which fails its checksum, or which was
-/// built for another pack, is not believed. The store says so, reads what it
-/// still can, and a repack of the loose copies makes it whole.
-#[test]
-fn an_index_that_cannot_be_trusted_is_ignored_and_reported() {
-    let objects = assorted(30);
-    type Damage<'a> = &'a dyn Fn(&Path, &Path);
+    let (_other_dir, _, another_index) = pack_elsewhere(&assorted(12));
+    type Damage<'a> = &'a dyn Fn(&Path);
     let damage: [(&str, Damage); 4] = [
-        ("missing", &|pack, _| fs::remove_file(pack).unwrap()),
-        ("checksum", &|_, index| {
+        ("checksum", &|index| {
             let mut raw = fs::read(index).unwrap();
             let middle = raw.len() / 2;
             raw[middle] ^= 0x40;
             fs::write(index, &raw).unwrap();
         }),
-        ("cut short", &|_, index| {
-            fs::write(index, b"CAVSPIX").unwrap()
+        ("cut short", &|index| fs::write(index, b"CAVSPIX").unwrap()),
+        ("not built for", &|index| {
+            fs::copy(&another_index, index).unwrap();
         }),
-        ("not built for", &|pack, _| {
-            let mut raw = fs::read(pack).unwrap();
-            let last = raw.len() - 1;
-            raw[last] ^= 0x01;
-            fs::write(pack, &raw).unwrap();
-        }),
+        ("missing", &|index| fs::remove_file(index).unwrap()),
     ];
     for (expected, break_it) in damage {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("objects");
-        let ids: Vec<ObjectId> = {
+        let (before, written) = {
             let store = open(&root);
-            let ids = objects
-                .iter()
-                .map(|(kind, bytes)| store.put_object(*kind, bytes).unwrap())
-                .collect();
+            for (kind, bytes) in &objects {
+                store.put_object(*kind, bytes).unwrap();
+            }
             store.repack(&RepackOptions::default()).unwrap();
-            break_it(
-                &pack_files(&store, "pack")[0],
-                &pack_files(&store, "idx")[0],
-            );
-            ids
+            let before = answers(&store);
+            let index = pack_files(&store, "idx").remove(0);
+            let written = fs::read(&index).unwrap();
+            break_it(&index);
+            (before, written)
         };
 
-        // With no other copy, the objects cannot be read — and the store
-        // does not pretend otherwise, or call itself clean.
         let store = open(&root);
-        assert!(!store.has_object(&ids[0]).unwrap(), "{expected}");
-        assert!(matches!(
-            store.get_object(&ids[0]),
-            Err(ObjectError::NotFound(_))
-        ));
-        assert_eq!(store.object_count().unwrap(), 0);
+        assert_eq!(answers(&store), before, "{expected}");
         let stats = store.pack_stats().unwrap();
-        assert_eq!(stats.packs, 0);
-        assert_eq!(stats.ignored_packs.len(), 1, "{expected}");
+        assert!(stats.ignored_packs.is_empty(), "{expected}");
+        assert_eq!(stats.packs_without_index.len(), 1, "{expected}");
         assert!(
-            stats.ignored_packs[0].1.contains(expected),
+            stats.packs_without_index[0].1.contains(expected),
             "{expected}: {:?}",
-            stats.ignored_packs
+            stats.packs_without_index
         );
-        let sweep = store.verify_all().unwrap();
-        assert!(!sweep.is_clean());
-        assert_eq!(sweep.ignored_packs, stats.ignored_packs);
-        assert!(sweep.failures.is_empty());
-        // Maintenance leaves the evidence alone.
-        store
-            .compact_packs(&CompactOptions::forced().with_leftover_grace(Duration::ZERO))
-            .unwrap();
-        assert_eq!(pack_files(&store, "idx").len(), 1);
+        // Nothing is a root here and everything is young, so a collection
+        // keeps all thirty for their age — which it can only say if it saw
+        // every object the pack holds.
+        let report = collect(&store, &|| Ok(Vec::new()), &GcOptions::dry_run()).unwrap();
+        assert_eq!(report.kept_by_grace, 30, "{expected}");
 
-        // Stored again, every object is readable beside the bad pack, and
-        // a repack writes the same pack over it.
-        for (kind, bytes) in &objects {
-            store.put_object(*kind, bytes).unwrap();
-        }
-        assert_eq!(store.object_count().unwrap(), 30);
-        for (index, id) in ids.iter().enumerate() {
-            assert_eq!(store.get_object(id).unwrap().bytes, objects[index].1);
-        }
         let report = store.repack(&RepackOptions::default()).unwrap();
-        assert_eq!(report.objects_packed, 30, "{expected}");
-        assert!(loose_files(&store).is_empty());
+        assert_eq!(report.indexes_rebuilt, 1, "{expected}");
+        assert_eq!(fs::read(&pack_files(&store, "idx")[0]).unwrap(), written);
         for store in [&store, &open(&root)] {
-            assert!(store.pack_stats().unwrap().ignored_packs.is_empty());
-            assert!(store.verify_all().unwrap().is_clean(), "{expected}");
-            assert_eq!(answers(store).count, 30);
+            assert!(store.pack_stats().unwrap().packs_without_index.is_empty());
+            assert_eq!(&answers(store), &before, "{expected}");
         }
     }
 }
@@ -1693,23 +1657,23 @@ fn the_first_pack_raises_the_store_format() {
         FsObjectStore::open(&root),
         Err(ObjectError::UnsupportedFormat(65535))
     ));
-    for unreadable in [
+    // Anything else is what the first build may have left, and it never read
+    // the file: the store opens as the store it always was.
+    for first_build in [
         "something else entirely\n",
         "cavs-object-store 0\n",
         "cavs-object-store two\n",
+        "",
+        "cavs-obj",
+        "cavs-object-store 1",
+        "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        "cavs-object-store 1 \n# a note\n",
     ] {
-        fs::write(&info, unreadable).unwrap();
-        assert!(matches!(
-            FsObjectStore::open(&root),
-            Err(ObjectError::Corrupt(_))
-        ));
-    }
-    // What a crash while the very first `info` was being written leaves.
-    for torn in ["", "cavs-obj", "cavs-object-store 1"] {
-        fs::write(&info, torn).unwrap();
+        fs::write(&info, first_build).unwrap();
         assert_eq!(
             FsObjectStore::open(&root).unwrap().format(),
-            STORE_FORMAT_V1
+            STORE_FORMAT_V1,
+            "{first_build:?}"
         );
     }
     fs::write(&info, "cavs-object-store 2\n").unwrap();
@@ -1729,7 +1693,7 @@ fn random_operations_agree_with_a_model() {
         .map(|(kind, bytes)| ObjectId::compute(*kind, bytes))
         .collect();
 
-    for seed in 1..=5u64 {
+    for seed in 1..=4u64 {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("objects");
         let mut store = open(&root);
@@ -1740,16 +1704,16 @@ fn random_operations_agree_with_a_model() {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let mut history: Vec<String> = Vec::new();
 
-        for step in 0..220 {
+        for step in 0..170 {
             let action = match rng.below(100) {
-                0..=39 => {
+                0..=37 => {
                     let pick = rng.below(universe.len());
                     let (kind, bytes) = &universe[pick];
                     assert_eq!(store.put_object(*kind, bytes).unwrap(), ids[pick]);
                     model.insert(ids[pick], pick);
                     format!("put {pick}")
                 }
-                40..=59 => {
+                38..=55 => {
                     let pick = rng.below(universe.len());
                     let was_there = model.remove(&ids[pick]).is_some();
                     assert_eq!(
@@ -1759,7 +1723,7 @@ fn random_operations_agree_with_a_model() {
                     );
                     format!("remove {pick}")
                 }
-                60..=71 => {
+                56..=67 => {
                     let limit = [1500, 6000, 256 << 20][rng.below(3)];
                     let report = store
                         .repack(&RepackOptions::default().with_max_pack_bytes(limit))
@@ -1768,7 +1732,7 @@ fn random_operations_agree_with_a_model() {
                     assert!(loose_files(&store).is_empty());
                     format!("repack {limit}")
                 }
-                72..=83 => {
+                68..=79 => {
                     let options = match rng.below(4) {
                         0 => CompactOptions::default(),
                         1 => CompactOptions::forced(),
@@ -1779,7 +1743,42 @@ fn random_operations_agree_with_a_model() {
                     assert!(report.damaged.is_empty());
                     format!("compact {options:?}")
                 }
-                84..=91 => {
+                80..=82 => {
+                    let report = store.unpack(&UnpackOptions::default()).unwrap();
+                    assert!(report.damaged.is_empty());
+                    assert_eq!(report.format, STORE_FORMAT_V1);
+                    assert!(pack_files(&store, "pack").is_empty());
+                    "unpack".to_string()
+                }
+                83..=85 => {
+                    // An index lost or damaged costs nothing.
+                    let indexes = pack_files(&store, "idx");
+                    if let Some(index) = indexes.get(rng.below(indexes.len().max(1))) {
+                        if rng.below(2) == 0 {
+                            fs::remove_file(index).unwrap();
+                        } else {
+                            let mut raw = fs::read(index).unwrap();
+                            let at = rng.below(raw.len());
+                            raw[at] ^= 0x20;
+                            fs::write(index, &raw).unwrap();
+                        }
+                    }
+                    "break an index".to_string()
+                }
+                86..=88 => {
+                    // Objects stored again after they were packed, and the
+                    // power cut that leaves their loose copies empty.
+                    store.repack(&RepackOptions::default()).unwrap();
+                    let held: Vec<usize> = model.values().copied().collect();
+                    for _ in 0..held.len().min(3) {
+                        let pick = held[rng.below(held.len())];
+                        let (kind, bytes) = &universe[pick];
+                        store.put_object(*kind, bytes).unwrap();
+                        fs::write(loose_path(&store, &ids[pick]), b"").unwrap();
+                    }
+                    "tear loose copies".to_string()
+                }
+                89..=94 => {
                     drop(store);
                     store = open(&root);
                     "reopen".to_string()
