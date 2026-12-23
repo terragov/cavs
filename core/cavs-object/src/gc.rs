@@ -43,12 +43,17 @@ pub struct GcOptions {
     /// what stops a collection from deleting a half-finished transaction's
     /// work out from under it.
     ///
-    /// Storing an object that is already in the store only brings its
-    /// timestamp forward when the timestamp is more than a minute old, so an
-    /// object stored again a moment ago may look up to a minute older than
-    /// it is. Any grace other than zero is therefore taken a minute longer
-    /// than it says, and the promise holds as written: what was stored
-    /// within `grace` is kept. A grace of zero protects nothing, as before.
+    /// Any grace other than zero is extended by 60 seconds. Storing an
+    /// object that is already in the store only brings its timestamp forward
+    /// when the timestamp is more than 60 seconds old, so an object stored
+    /// again a moment ago may look up to 60 seconds older than it is; with
+    /// the extension the promise holds as written, and what was stored
+    /// within `grace` is kept.
+    ///
+    /// A grace of zero is not extended and protects nothing: an object
+    /// stored again while the collection sweeps, whose file was less than
+    /// 60 seconds old, keeps the timestamp it had and is deleted with the
+    /// rest. Use it only on a store nothing is writing to.
     pub grace: Duration,
     /// Ids a caller has claimed. A lease says "I am about to reference this",
     /// which the reference store cannot yet know.

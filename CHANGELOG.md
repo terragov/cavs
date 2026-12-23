@@ -111,7 +111,9 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - A loose copy that does not read back — what a second write of a packed
     object leaves when the power goes before it is flushed — does not hide
     the packed copy: reads fall through to the pack, and a repack deletes the
-    file.
+    file and packs the object again from the sound copy under the file's
+    timestamp, so that an object stored again onto such a file does not go
+    back to looking as old as its pack.
   - An object is never reported missing while a repack or an unpack is
     moving it between a loose file and a pack, through the same handle or
     another: a read answers "not here" only for packs that were the handle's

@@ -146,15 +146,20 @@ from the bytes in hand. A file of that length is taken for the object, and
 its timestamp is brought forward only when it is more than a minute old — a
 store that is handed the same objects again and again is not writing metadata
 each time. To make up for that minute, `collect` takes any grace period other
-than zero a minute longer than it says. A file of another length is what a
-write cut short by a crash leaves — empty, or stopped part way — and is
+than zero a minute longer than it says; a grace of zero is not extended, and
+protects nothing stored again during the sweep. A file of another length is
+what a write cut short by a crash leaves — empty, or stopped part way — and is
 written afresh. A file of the right length with the wrong bytes in it is not
 looked for by `put_object`: a read refuses it, and `verify_all` reports it.
 
 **A loose copy that does not read does not hide a packed one.** A second write
 of a packed object is not synced until the next `flush`, and a power cut in
 between can leave its file damaged under the right name. Reads fall through to
-the pack, and a repack deletes the file.
+the pack. A repack deletes the file and keeps its date: the file may have been
+taken for the object by a later `put_object` and had its timestamp brought
+forward, which is then the only record that the object is wanted again, so
+the object is packed again from the sound copy under the file's timestamp.
+An unpack does the same with the loose file it writes.
 
 **A crash leaves nothing to repair.** A pack is written under `tmp/`, synced,
 renamed, and only then indexed. A crash in between leaves a pack without an
@@ -178,8 +183,20 @@ place they were, and none of them is safe against another doing the same.
   business of whatever already keeps two writers off the same references.
   A collection does notice that the packs were rearranged under its mark,
   deletes nothing, and sets `GcReport::aborted_because_packs_changed`.
-- Reading and storing objects needs no such care, from any handle, at any
-  time — including while another handle repacks, compacts or unpacks.
+- Reading objects needs no such care, from any handle, at any time —
+  including while another handle repacks, compacts or unpacks. Neither does
+  storing them, with one exception.
+- The exception: storing an object again through one handle while a
+  collection through another handle, or in another process, is sweeping
+  that same object. If the object is old and nothing refers to it, the
+  second write is the only sign that it is wanted, and all it does is bring
+  the file's timestamp forward. The collection reads the timestamp and then
+  deletes the file, and a write that lands between those two steps is lost:
+  `put_object` returns the id, and the file is gone. Through one handle the
+  two are under the same lock and this cannot happen. So the writers of a
+  store and its collection belong on the same handle, or the references
+  that will name the objects have to be published — and the collection has
+  to see them as roots — before it runs.
 
 A compaction and an unpack wait a moment — a tenth of a second, or three
 seconds on a filesystem that stamps directories in whole seconds — before they
