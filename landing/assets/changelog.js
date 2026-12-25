@@ -4,7 +4,7 @@
 (function () {
   "use strict";
 
-  var REPO = "orelvis15/cavs";
+  var REPO = "Bit-Lake-Lab/cavs";
   var BRANCH = "main";
   var RAW = "https://raw.githubusercontent.com/" + REPO + "/" + BRANCH + "/CHANGELOG.md";
   var BLOB = "https://github.com/" + REPO + "/blob/" + BRANCH + "/";

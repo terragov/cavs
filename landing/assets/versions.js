@@ -23,7 +23,7 @@
 (function () {
   "use strict";
 
-  var REPO = "orelvis15/cavs";
+  var REPO = "Bit-Lake-Lab/cavs";
   var API = "https://api.github.com/repos/" + REPO + "/releases?per_page=100";
   var RELEASES_URL = "https://github.com/" + REPO + "/releases";
   var CACHE_KEY = "cavs:releases:v1";

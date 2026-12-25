@@ -36,7 +36,7 @@ hasn't chosen, and the nav toggle sets an explicit `data-theme` that persists in
 
 `assets/changelog.js` fetches `CHANGELOG.md` straight from the repository and
 renders it in the browser, so the page is always current. The repo/branch are
-constants at the top of that file (`orelvis15/cavs`, `main`); relative doc links
+constants at the top of that file (`Bit-Lake-Lab/cavs`, `main`); relative doc links
 resolve to the GitHub blob view. If the fetch fails, it links out to GitHub.
 
 ## Charts

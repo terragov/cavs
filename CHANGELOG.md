@@ -193,7 +193,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
-- **zstd 0.14** (terragov/cavs#14). The workspace moves from `zstd = "0.13"`
+- **zstd 0.14** (Bit-Lake-Lab/cavs#14). The workspace moves from `zstd = "0.13"`
   to `zstd = "0.14"`, which locks `zstd` 0.14.3, `zstd-safe` 8.2.0 and
   `zstd-sys` 2.1.2 and clears RUSTSEC-2026-0391, -0398, -0403 and -0410.
   No call site changed. The bundled libzstd is 1.5.7 on both lines and the

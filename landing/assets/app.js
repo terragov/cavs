@@ -95,7 +95,7 @@
   (function () {
     var badge = document.querySelector(".brand .tag");
     if (!badge || !window.fetch) return;
-    fetch("https://api.github.com/repos/orelvis15/cavs/releases/latest", {
+    fetch("https://api.github.com/repos/Bit-Lake-Lab/cavs/releases/latest", {
       headers: { Accept: "application/vnd.github+json" },
     })
       .then(function (r) { return r.ok ? r.json() : null; })

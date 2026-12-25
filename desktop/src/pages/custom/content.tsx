@@ -7,7 +7,7 @@ import { Icon } from "../../components/Icon";
 import { PageShell } from "./PageShell";
 import type { CustomPageProps } from "./types";
 
-const ISSUE_URL = "https://github.com/orelvis15/cavs/issues";
+const ISSUE_URL = "https://github.com/Bit-Lake-Lab/cavs/issues";
 const DOCS_URL = "https://github.com/orelvis15/cavs-oss";
 
 // ---------------- Projects ----------------
@@ -32,7 +32,7 @@ export function Projects({ sectionId, navigate }: CustomPageProps) {
 }
 
 // ---------------- Plugin Helper (engine-aware) ----------------
-const PLUGINS_RELEASE_URL = "https://github.com/orelvis15/cavs/releases?q=plugins";
+const PLUGINS_RELEASE_URL = "https://github.com/Bit-Lake-Lab/cavs/releases?q=plugins";
 
 export function PluginHelper({ sectionId }: CustomPageProps) {
   const { lang } = useI18n();
@@ -189,7 +189,7 @@ let out = dispatch("analyze", &serde_json::json!({
 }), None, None)?;`,
   },
   Go: {
-    install: `go get github.com/orelvis15/cavs/sdks/go`,
+    install: `go get github.com/Bit-Lake-Lab/cavs/sdks/go`,
     lang: "go",
     example: `res, err := cavs.Analyze(cavs.AnalyzeRequest{
     OldPath: "build_old",
