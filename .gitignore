@@ -35,3 +35,6 @@ desktop/src-tauri/target/
 *.log
 .idea/
 .vscode/
+
+# Local agent settings
+.claude/
