@@ -11,7 +11,7 @@
 
   <name>CAVS SDK</name>
   <description>Kotlin/JVM SDK for CAVS, over the native Rust core via the C ABI</description>
-  <url>https://github.com/orelvis15/cavs</url>
+  <url>https://github.com/Bit-Lake-Lab/cavs</url>
 
   <licenses>
     <license>
@@ -29,9 +29,9 @@
   </developers>
 
   <scm>
-    <connection>scm:git:https://github.com/orelvis15/cavs.git</connection>
-    <developerConnection>scm:git:ssh://git@github.com/orelvis15/cavs.git</developerConnection>
-    <url>https://github.com/orelvis15/cavs</url>
+    <connection>scm:git:https://github.com/Bit-Lake-Lab/cavs.git</connection>
+    <developerConnection>scm:git:ssh://git@github.com/Bit-Lake-Lab/cavs.git</developerConnection>
+    <url>https://github.com/Bit-Lake-Lab/cavs</url>
   </scm>
 
   <properties>
